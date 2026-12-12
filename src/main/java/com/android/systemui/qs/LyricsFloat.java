@@ -6,13 +6,16 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 
 /**
- * "Desktop lyrics" style floating caption: white text with a black outline
+ * "Desktop lyrics" style floating caption: colored text with a contrasting outline
  * (karaoke style), no background. Long-press (~450ms) starts a drag; a plain
  * tap hides it. The text is clamped to the screen.
  */
@@ -46,10 +49,7 @@ public final class LyricsFloat {
         if (sWm == null) {
             return;
         }
-        float sizePx = android.util.TypedValue.applyDimension(
-                android.util.TypedValue.COMPLEX_UNIT_SP, 7f,
-                app.getResources().getDisplayMetrics());
-        LyricView text = new LyricView(app, sizePx);
+        LyricView text = new LyricView(app, false);
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -61,6 +61,17 @@ public final class LyricsFloat {
         lp.x = 40;
         lp.y = 120;
         lp.setTitle("XTCLyrics");
+        text.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, or, ob) ->
+                view.post(() -> {
+                    if (sView != view) return;
+                    int x = clampX(view, lp.x);
+                    int y = clampY(view, lp.y);
+                    if (x != lp.x || y != lp.y) {
+                        lp.x = x;
+                        lp.y = y;
+                        sWm.updateViewLayout(view, lp);
+                    }
+                }));
         text.setOnTouchListener(new View.OnTouchListener() {
             private float mDownRawX, mDownRawY;
             private int mStartX, mStartY;
@@ -136,7 +147,8 @@ public final class LyricsFloat {
 
     private static int clampY(View view, int y) {
         int screenH = view.getResources().getDisplayMetrics().heightPixels;
-        return Math.max(0, Math.min(y, screenH - view.getHeight()));
+        int bottom = Math.round(8f * view.getResources().getDisplayMetrics().density);
+        return Math.max(0, Math.min(y, screenH - view.getHeight() - bottom));
     }
 
     /** Live text: current lyric line (title fallback when no lrc exists). */
@@ -146,26 +158,42 @@ public final class LyricsFloat {
         }
     }
 
-    /** White fill + black outline caption. */
-    private static final class LyricView extends View {
-        private final Paint mFill;
-        private final Paint mStroke;
-        private final Paint.FontMetrics mFm;
-        private String mText = "歌词";
+    static void refreshStyle() {
+        if (sView != null) sView.applyStyle(PanelAppearance.get(sView.getContext()));
+    }
 
-        LyricView(Context c, float sizePx) {
+    static final class LyricView extends View {
+        private final TextPaint mFill = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint.FontMetrics mFm = new Paint.FontMetrics();
+        private final boolean mPreview;
+        private String mText = "歌词";
+        private String mDisplayText = mText;
+
+        LyricView(Context c, boolean preview) {
             super(c);
-            mFill = new Paint(Paint.ANTI_ALIAS_FLAG);
-            mFill.setColor(Color.WHITE);
+            mPreview = preview;
+            if (preview) mText = "歌词预览";
             mFill.setTypeface(Typeface.DEFAULT_BOLD);
-            mFill.setTextSize(sizePx);
-            mStroke = new Paint(mFill);
-            mStroke.setColor(Color.BLACK);
+            mStroke.setTypeface(Typeface.DEFAULT_BOLD);
             mStroke.setStyle(Paint.Style.STROKE);
-            mStroke.setStrokeWidth(sizePx * 0.32f);
             mStroke.setStrokeJoin(Paint.Join.ROUND);
             mStroke.setStrokeCap(Paint.Cap.ROUND);
-            mFm = mFill.getFontMetrics();
+            applyStyle(PanelAppearance.get(c));
+        }
+
+        void applyStyle(PanelAppearance appearance) {
+            float sizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+                    appearance.lyricSize, getResources().getDisplayMetrics());
+            mFill.setColor(appearance.lyricColor);
+            mFill.setTextSize(sizePx);
+            mStroke.setColor(Color.luminance(appearance.lyricColor) > 0.17f
+                    ? Color.BLACK : Color.WHITE);
+            mStroke.setTextSize(sizePx);
+            mStroke.setStrokeWidth(sizePx * 0.32f);
+            mFill.getFontMetrics(mFm);
+            requestLayout();
+            invalidate();
         }
 
         void setText(String t) {
@@ -177,23 +205,25 @@ public final class LyricsFloat {
             invalidate();
         }
 
-        String text() {
-            return mText;
-        }
-
         @Override
         protected void onMeasure(int wSpec, int hSpec) {
-            float w = mStroke.measureText(mText) + mStroke.getStrokeWidth();
+            int naturalWidth = (int) Math.ceil(mFill.measureText(mText) + mStroke.getStrokeWidth());
+            int width = resolveSize(Math.min(naturalWidth,
+                    getResources().getDisplayMetrics().widthPixels), wSpec);
+            mDisplayText = TextUtils.ellipsize(mText, mFill,
+                    Math.max(0f, width - mStroke.getStrokeWidth()), TextUtils.TruncateAt.END)
+                    .toString();
             int h = (int) Math.ceil(mFm.bottom - mFm.top + mStroke.getStrokeWidth());
-            setMeasuredDimension((int) Math.ceil(w), h);
+            setMeasuredDimension(width, resolveSize(h, hSpec));
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             float baseline = getHeight() * 0.5f - (mFm.ascent + mFm.descent) * 0.5f;
-            float x = mStroke.getStrokeWidth() * 0.5f;
-            canvas.drawText(mText, x, baseline, mStroke);
-            canvas.drawText(mText, x, baseline, mFill);
+            float x = mPreview ? (getWidth() - mFill.measureText(mDisplayText)) * 0.5f
+                    : mStroke.getStrokeWidth() * 0.5f;
+            canvas.drawText(mDisplayText, x, baseline, mStroke);
+            canvas.drawText(mDisplayText, x, baseline, mFill);
         }
     }
 }

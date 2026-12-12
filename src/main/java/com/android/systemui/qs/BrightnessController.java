@@ -51,8 +51,13 @@ public class BrightnessController {
     public int getBrightness() {
         int system = Settings.System.getInt(mResolver, Settings.System.SCREEN_BRIGHTNESS, 128);
         int clamped = Math.max(MIN_BRIGHTNESS, Math.min(MAX_BRIGHTNESS, system));
-        return Math.round((clamped - MIN_BRIGHTNESS) * (float) SLIDER_MAX
-                / (MAX_BRIGHTNESS - MIN_BRIGHTNESS));
+        return progressForBrightness(clamped);
+    }
+
+    private static int progressForBrightness(int value) {
+        double fraction = (value - MIN_BRIGHTNESS)
+                / (double) (MAX_BRIGHTNESS - MIN_BRIGHTNESS);
+        return (int) Math.round(SLIDER_MAX * Math.pow(fraction, 1.0 / 0.72));
     }
 
     /**
@@ -65,12 +70,18 @@ public class BrightnessController {
         int value = MIN_BRIGHTNESS + Math.round((float) Math.pow(f, 0.72f)
                 * (MAX_BRIGHTNESS - MIN_BRIGHTNESS));
         try {
-            Settings.System.putInt(mResolver, Settings.System.SCREEN_BRIGHTNESS, value);
+            boolean applied = Settings.System.putInt(
+                    mResolver, Settings.System.SCREEN_BRIGHTNESS, value);
             Settings.System.putInt(mResolver, Settings.System.SCREEN_BRIGHTNESS_MODE,
                     Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+            if (applied && mListener != null) {
+                mListener.onBrightnessChanged(progressForBrightness(value), SLIDER_MAX);
+                return;
+            }
         } catch (Throwable ignored) {
             // Setting the brightness must never crash the status bar.
         }
+        dispatch();
     }
 
     public void register(OnBrightnessChangedListener listener) {

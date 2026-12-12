@@ -188,29 +188,24 @@ public final class NetworkPlaneIcons {
     }
 
     public static Drawable get(Context context, boolean online) {
-        Bitmap bitmap = decode(online);
+        float density = context.getResources().getDisplayMetrics().density;
+        int w = Math.max(1, Math.round(TARGET_W_DP * density));
+        int h = Math.max(1, Math.round(TARGET_H_DP * density));
+        Bitmap bitmap = online ? sOnline : sOffline;
+        if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
+            Bitmap source;
+            try { source = decodeBase64(online ? B64_ONLINE : B64_OFFLINE); }
+            catch (RuntimeException unavailable) { return null; }
+            if (source == null) return null;
+            bitmap = scale(context, source);
+            if (bitmap != source) source.recycle();
+            if (online) sOnline = bitmap;
+            else sOffline = bitmap;
+        }
         if (bitmap == null) {
             return null;
         }
-        Bitmap scaled = scale(context, bitmap);
-        return new BitmapDrawable(context.getResources(), scaled);
-    }
-
-    private static Bitmap decode(boolean online) {
-        try {
-            if (online) {
-                if (sOnline == null) {
-                    sOnline = decodeBase64(B64_ONLINE);
-                }
-                return sOnline;
-            }
-            if (sOffline == null) {
-                sOffline = decodeBase64(B64_OFFLINE);
-            }
-            return sOffline;
-        } catch (Throwable ignored) {
-            return null;
-        }
+        return new BitmapDrawable(context.getResources(), bitmap);
     }
 
     private static Bitmap decodeBase64(String value) {

@@ -5,28 +5,13 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.RadialGradient;
 import android.graphics.RectF;
-import android.graphics.Shader;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.View;
 
-/**
- * Frosted-glass circular shortcut of the pull-down grid.
- *
- * The user's spec: two rows of four round buttons -
- *   Wi-Fi | mobile data | Bluetooth | hotspot
- *   screen flashlight | screen recording | eye comfort | keep screen awake
- * - and every one of them must have the frosted-glass look.
- *
- * Glass look: the panel already paints a blurred screenshot of the layer below
- * as its backdrop, so each button is drawn as a translucent radial "glass"
- * circle (soft white gradient + bright rim + top highlight) that lets that blur
- * show through.  The icons are hand-drawn paths (no bitmaps, no Lottie, no
- * allocations in onDraw) to stay light on the 1 GB / Wear-4100 hardware.
- */
-public class GlassTileView extends View {
+/** Circular shortcut of the pull-down grid and quick cube. */
+public class GlassTileView extends View implements LiquidGlass.Host {
 
     public interface OnTileClickListener {
         void onTileClick(int index);
@@ -41,21 +26,16 @@ public class GlassTileView extends View {
         void onTileDragEnd(GlassTileView tile, boolean cancelled);
     }
 
-    private final Paint mGlassPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mHighlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final LiquidGlass.Surface mGlass = new LiquidGlass.Surface(this, LiquidGlass.Kind.BUTTON);
     private final Paint mIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private int mIconColor;
     private final RectF mOval = new RectF();
-    private final RectF mHighlightRect = new RectF();
     private final Path mPath = new Path();
 
     private int mIndex;
     private boolean mOn;
     private boolean mPressed;
     private OnTileClickListener mListener;
-    private android.graphics.Shader mGradient;
-    private RadialGradient mGradientOn;
     private float mDownX;
     private float mDownY;
     private boolean mCancelled;
@@ -67,7 +47,6 @@ public class GlassTileView extends View {
     private float mDownRawY;
     private Runnable mLongPressRunnable;
     private boolean mShaking;
-    private int mGradientTheme = -1;
     private float mOnProgress;
     private android.animation.ValueAnimator mIconAnimator;
     /** 0..1 flight animation for the airplane tile (out, then back in). */
@@ -78,7 +57,6 @@ public class GlassTileView extends View {
     /** Caption drawn under the ball while the drag-edit mode is active. */
     private String mCaption;
     private boolean mCaptionVisible;
-    private boolean mCaptionDrawn;
     private float mBallCx, mBallCy, mBallR;
     private final android.text.TextPaint mCaptionPaint =
             new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
@@ -105,11 +83,6 @@ public class GlassTileView extends View {
 
     public GlassTileView(Context context, AttributeSet attrs) {
         super(context, attrs);
-        mRimPaint.setStyle(Paint.Style.STROKE);
-        mRimPaint.setColor(0xCCFFFFFF);
-        mHighlightPaint.setStyle(Paint.Style.STROKE);
-        mHighlightPaint.setColor(0x33FFFFFF);
-        mGlowPaint.setStyle(Paint.Style.STROKE);
         mIconPaint.setStyle(Paint.Style.STROKE);
         mIconPaint.setStrokeCap(Paint.Cap.ROUND);
         mIconPaint.setStrokeJoin(Paint.Join.ROUND);
@@ -194,17 +167,21 @@ public class GlassTileView extends View {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        buildGradients();
+        updateGlassBounds();
     }
 
     /** Rebuilds the glass ramps for the current theme (white / grey). */
-    private void buildGradients() {
+    @Override
+    public LiquidGlass.Surface getGlassSurface() {
+        return mGlass;
+    }
+
+    private void updateGlassBounds() {
         int w = getWidth();
         int h = getHeight();
         if (w == 0 || h == 0) {
             return;
         }
-        mGradientTheme = PillBackground.getThemeVersion();
         // Edit mode draws a caption under the ball. QSPanel.setEditSpacing gives
         // the row balls extra height for that band (h > w); the quick-cube balls
         // keep their square cell and draw the caption outside their bounds.
@@ -223,72 +200,28 @@ public class GlassTileView extends View {
         mBallCx = cx;
         mBallCy = cy;
         mBallR = size * 0.5f;
-        mOval.set(cx - size * 0.5f, cy - size * 0.5f, cx + size * 0.5f, cy + size * 0.5f);
-        // clear centre (see-through) with a soft bright rim: radial white ramp
-        // (grey ramp when the panel is in dark mode)
-        boolean darkGlass = PillBackground.isDarkMode();
-        int c0 = darkGlass ? 0x0AA0A0A0 : 0x06FFFFFF;
-        int c1 = darkGlass ? 0x22A0A0A0 : 0x12FFFFFF;
-        int c2 = darkGlass ? 0x48A0A0A0 : 0x3AFFFFFF;
-        int c3 = darkGlass ? 0x70C0C0C0 : 0x62FFFFFF;
-        mGradient = new RadialGradient(cx, cy, size * 0.56f,
-                new int[]{c0, c1, c2, c3},
-                new float[]{0f, 0.52f, 0.82f, 1f}, Shader.TileMode.CLAMP);
-        // ON state: solid blue glass (HQB accent blue #108CFF)
-        mGradientOn = new RadialGradient(cx, cy, size * 0.58f,
-                new int[]{0xB8108CFF, 0xDA0B7DE0, 0xE6086BB8},
-                new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
-        mGlassPaint.setShader(mGradient);
-        mRimPaint.setStrokeWidth(Math.max(1f, size * 0.025f));
-        mHighlightPaint.setStrokeWidth(Math.max(1f, size * 0.02f));
-        mGlowPaint.setStrokeWidth(Math.max(1.5f, size * 0.045f));
+        float rim = Math.max(1f, size * 0.025f);
+        float radius = Math.max(0f, mBallR - rim);
+        mGlass.setBounds(cx - radius, cy - radius, cx + radius, cy + radius, radius);
         mIconPaint.setStrokeWidth(Math.max(1.6f, size * 0.055f));
-        mHighlightRect.set(cx - size * 0.34f, cy - size * 0.34f,
-                cx + size * 0.34f, cy + size * 0.34f);
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (mGradientTheme != PillBackground.getThemeVersion()
-                || mCaptionVisible != mCaptionDrawn) {
-            mCaptionDrawn = mCaptionVisible;
-            buildGradients();
-        }
         float cx = mBallCx > 0 ? mBallCx : getWidth() * 0.5f;
         float cy = mBallCy > 0 ? mBallCy : getHeight() * 0.5f;
         float radius = mBallR > 0 ? mBallR : Math.min(getWidth(), getHeight()) * 0.5f;
         if (radius <= 0) {
             return;
         }
-        mGlassPaint.setShader(mOn ? mGradientOn : mGradient);
-        mGlassPaint.setAlpha(mOn ? 255 : 210);
-        canvas.drawCircle(cx, cy, radius - mRimPaint.getStrokeWidth(), mGlassPaint);
-        // ON: bright rim + blue glow ring, OFF: soft white rim
-        mRimPaint.setColor(mOn ? 0xFFFFFFFF : 0x99FFFFFF);
-        canvas.drawCircle(cx, cy, radius - mRimPaint.getStrokeWidth(), mRimPaint);
-        if (mOn) {
-            mRimPaint.setColor(0x66108CFF);
-            mRimPaint.setStrokeWidth(mRimPaint.getStrokeWidth() * 2.2f);
-            canvas.drawCircle(cx, cy, radius - mRimPaint.getStrokeWidth(), mRimPaint);
-            mRimPaint.setStrokeWidth(mRimPaint.getStrokeWidth() / 2.2f);
-        }
-        // frosted top highlight
-        canvas.drawArc(mHighlightRect, 200f, 140f, false, mHighlightPaint);
+        mGlass.draw(canvas, mOn);
         if (mPressed) {
-            mGlassPaint.setAlpha(70);
-            canvas.drawCircle(cx, cy, radius, mGlassPaint);
+            mGlass.drawPressed(canvas);
         }
-        mIconPaint.setColor(0xFFFFFFFF);
-        // rim glow: the TOP-LEFT edge is clearly brighter, fading to the bottom-right
-        mGlowPaint.setShader(new android.graphics.LinearGradient(
-                cx - radius, cy - radius, cx + radius, cy + radius,
-                new int[]{0xA8FFFFFF, 0x44FFFFFF, 0x12FFFFFF, 0x04000000, 0x00000000},
-                new float[]{0f, 0.22f, 0.5f, 0.78f, 1f}, Shader.TileMode.CLAMP));
-        canvas.drawCircle(cx, cy, radius - mGlowPaint.getStrokeWidth(),
-                mGlowPaint);
-        mGlowPaint.setShader(null);
-        drawIcon(canvas, cx, cy, radius * 0.58f, mOn ? 255 : 150);
+        mIconColor = LiquidGlass.foreground(mOn);
+        mIconPaint.setColor(mIconColor);
+        drawIcon(canvas, cx, cy, radius * 0.58f, mOn ? 255 : 210);
         // edit mode: the shortcut's function name follows the ball
         if (mCaptionVisible && mCaption != null && !mCaption.isEmpty()) {
             mCaptionPaint.setColor(0xFFFFFFFF);
@@ -333,6 +266,10 @@ public class GlassTileView extends View {
                 return true;
             case MotionEvent.ACTION_MOVE:
                 if (mLongPressed) {
+                    if (!mEditMode && (mIndex == QsToggles.TILE_FLASHLIGHT
+                            || mIndex == QsToggles.TILE_SCREEN_RECORD)) {
+                        return true;
+                    }
                     if (getParent() != null) {
                         getParent().requestDisallowInterceptTouchEvent(true);
                     }
@@ -382,6 +319,7 @@ public class GlassTileView extends View {
                     return true;
                 }
                 if (!mCancelled && !mLongPressed && mListener != null && isEnabled()) {
+                    mGlass.pulse(mDownX, mDownY);
                     mListener.onTileClick(mIndex);
                 }
                 mLongPressed = false;
@@ -446,7 +384,7 @@ public class GlassTileView extends View {
             return;
         }
         mCaptionVisible = visible;
-        buildGradients();
+        updateGlassBounds();
         invalidate();
     }
 
@@ -493,7 +431,7 @@ public class GlassTileView extends View {
                 // original XTC vector shape: grey base, then a WHITE fill that
                 // rises from the bottom while the switch is ON (fill animation)
                 mIconPaint.setStyle(Paint.Style.FILL);
-                mIconPaint.setColor(0xFF8E8E8E);
+                mIconPaint.setColor(mOn ? 0xFFB5CBDF : mIconColor);
                 mIconPaint.setAlpha(alpha);
                 QsIcons.drawTile(canvas, mIndex, cx, cy, r * 1.85f, mIconPaint);
                 if (mOnProgress > 0.01f) {
@@ -501,12 +439,12 @@ public class GlassTileView extends View {
                     float half = r * 0.94f;
                     float top = (cy + half) - (half * 2f) * mOnProgress;
                     canvas.clipRect(cx - half, top, cx + half, cy + half);
-                    mIconPaint.setColor(0xFFFFFFFF);
+                    mIconPaint.setColor(mIconColor);
                     mIconPaint.setAlpha(alpha);
                     QsIcons.drawTile(canvas, mIndex, cx, cy, r * 1.85f, mIconPaint);
                     canvas.restoreToCount(save);
                 }
-                mIconPaint.setColor(0xFFFFFFFF);
+                mIconPaint.setColor(mIconColor);
                 mIconPaint.setStyle(old);
                 return;
             case QsToggles.TILE_HOTSPOT:
@@ -514,11 +452,15 @@ public class GlassTileView extends View {
                 mIconPaint.setStyle(old);
                 return;
             case QsToggles.TILE_FLASHLIGHT: {
+                // DC_SYSUI ic_quick_flashlight (1:1) + light rays that spread out
+                // while the tile switches on
                 mIconPaint.setStyle(Paint.Style.FILL);
                 mIconPaint.setAlpha(alpha);
                 QsIcons.drawTile(canvas, mIndex, cx, cy, r * 2.45f, mIconPaint);
+                drawFlashlightRays(canvas, cx, cy, r, alpha, mOnProgress);
                 mIconPaint.setAlpha(alpha);
                 mIconPaint.setStyle(old);
+                mIconPaint.setStrokeCap(Paint.Cap.ROUND);
                 return;
             }
             case QsToggles.TILE_AIRPLANE: {
@@ -526,14 +468,14 @@ public class GlassTileView extends View {
                 float box = r * 1.85f;
                 float half = box * 0.5f;
                 mIconPaint.setStyle(Paint.Style.FILL);
-                mIconPaint.setColor(0xFF8E8E8E);
+                mIconPaint.setColor(mOn ? 0xFFB5CBDF : mIconColor);
                 mIconPaint.setAlpha(alpha);
                 QsIcons.drawTile(canvas, mIndex, cx, cy, box, mIconPaint);
                 if (mOnProgress > 0.01f) {
                     int save = canvas.save();
                     canvas.clipRect(cx - half, cy - half,
                             cx - half + box * mOnProgress, cy + half);
-                    mIconPaint.setColor(0xFFFFFFFF);
+                    mIconPaint.setColor(mIconColor);
                     mIconPaint.setAlpha(alpha);
                     QsIcons.drawTile(canvas, mIndex, cx, cy, box, mIconPaint);
                     canvas.restoreToCount(save);
@@ -561,14 +503,17 @@ public class GlassTileView extends View {
                 drawFlashlight(canvas, cx, cy, r);
                 break;
             case QsToggles.TILE_SCREEN_RECORD:
-                drawScreenRecord(canvas, cx, cy, r);
-                break;
+                drawScreenRecord(canvas, cx, cy, r, alpha);
+                mIconPaint.setStyle(old);
+                return;
             case QsToggles.TILE_EYE_COMFORT:
-                drawEye(canvas, cx, cy, r);
-                break;
+                drawEye(canvas, cx, cy, r, alpha);
+                mIconPaint.setStyle(old);
+                return;
             case QsToggles.TILE_KEEP_AWAKE:
-                drawSun(canvas, cx, cy, r);
-                break;
+                drawSun(canvas, cx, cy, r, alpha);
+                mIconPaint.setStyle(old);
+                return;
             case QsToggles.TILE_AIRPLANE:
                 drawAirplane(canvas, cx, cy, r);
                 break;
@@ -598,8 +543,8 @@ public class GlassTileView extends View {
         // dot (bottom layer): keep it clearly visible even when Wi-Fi is off
         float dotP = Math.min(1f, mOnProgress * 4f);
         mIconPaint.setStyle(Paint.Style.FILL);
+        mIconPaint.setColor(mIconColor);
         mIconPaint.setAlpha(scaledAlpha(alpha, 0.45f + 0.55f * dotP));
-        mIconPaint.setColor(0xFFFFFFFF);
         canvas.drawCircle(cx, baseY - r * 0.02f, r * 0.135f, mIconPaint);
         mIconPaint.setStyle(Paint.Style.STROKE);
         mIconPaint.setStrokeWidth(Math.max(1.6f, r * 0.13f));
@@ -623,7 +568,7 @@ public class GlassTileView extends View {
         float left = cx - totalW * 0.5f;
         float baseY = cy + r * 0.44f;
         mIconPaint.setStyle(Paint.Style.FILL);
-        mIconPaint.setColor(0xFFFFFFFF);
+        mIconPaint.setColor(mIconColor);
         for (int i = 0; i < bars; i++) {
             float h = r * (0.24f + 0.21f * i);
             float layer = Math.max(0f, Math.min(1f, mOnProgress * bars - i));
@@ -642,7 +587,7 @@ public class GlassTileView extends View {
         mIconPaint.setStrokeWidth(Math.max(1.6f, r * 0.135f));
         mIconPaint.setStrokeJoin(Paint.Join.ROUND);
         mIconPaint.setStrokeCap(Paint.Cap.ROUND);
-        mIconPaint.setColor(0xFF8E8E8E);
+        mIconPaint.setColor(mIconColor);
         mIconPaint.setAlpha(scaledAlpha(alpha, 0.90f));
         mPath.reset();
         // vertical stem
@@ -661,7 +606,7 @@ public class GlassTileView extends View {
 
     /** Hotspot: centre dot first, then the wide arcs ring out from the centre. */
     private void drawHotspot(Canvas canvas, float cx, float cy, float r, int alpha) {
-        mIconPaint.setColor(0xFFFFFFFF);
+        mIconPaint.setColor(mIconColor);
         mIconPaint.setStyle(Paint.Style.FILL);
         float dotP = Math.min(1f, mOnProgress * 4f);
         mIconPaint.setAlpha(scaledAlpha(alpha, 0.30f + 0.70f * dotP));
@@ -679,25 +624,23 @@ public class GlassTileView extends View {
         mIconPaint.setAlpha(alpha);
     }
 
-    /** Multi-touch: two fingertips with touch ripples. */
     private void drawMultiTouch(Canvas canvas, float cx, float cy, float r, int alpha) {
-        mIconPaint.setColor(0xFFFFFFFF);
+        mIconPaint.setColor(mIconColor);
         mIconPaint.setAlpha(alpha);
         mIconPaint.setStyle(Paint.Style.FILL);
-        // two fingertips
-        canvas.drawCircle(cx - r * 0.28f, cy - r * 0.10f, r * 0.17f, mIconPaint);
-        canvas.drawCircle(cx + r * 0.30f, cy - r * 0.28f, r * 0.15f, mIconPaint);
-        // touch ripples under the fingers
-        mIconPaint.setStyle(Paint.Style.STROKE);
-        mIconPaint.setStrokeWidth(Math.max(1.4f, r * 0.09f));
-        mOval.set(cx - r * 0.52f, cy + r * 0.06f, cx - r * 0.04f, cy + r * 0.54f);
-        canvas.drawArc(mOval, 200f, 140f, false, mIconPaint);
-        mOval.set(cx + r * 0.06f, cy - r * 0.12f, cx + r * 0.54f, cy + r * 0.36f);
-        canvas.drawArc(mOval, 200f, 140f, false, mIconPaint);
+        float radius = r * 0.29f;
+        if (mOn) {
+            float dx = r * 0.37f;
+            float dy = r * 0.26f;
+            canvas.drawCircle(cx - dx, cy + dy, radius, mIconPaint);
+            canvas.drawCircle(cx + dx, cy - dy, radius, mIconPaint);
+        } else {
+            canvas.drawCircle(cx, cy, radius, mIconPaint);
+        }
     }
 
     private void drawFlashlight(Canvas canvas, float cx, float cy, float r) {
-        mIconPaint.setColor(0xFFFFFFFF);
+        mIconPaint.setColor(mIconColor);
         mIconPaint.setStyle(Paint.Style.FILL);
         // head
         mOval.set(cx - r * 0.40f, cy - r * 0.52f, cx + r * 0.40f, cy - r * 0.04f);
@@ -713,31 +656,84 @@ public class GlassTileView extends View {
         canvas.drawLine(cx + r * 0.20f, cy - r * 0.68f, cx + r * 0.44f, cy - r * 0.86f, mIconPaint);
     }
 
-    private void drawScreenRecord(Canvas canvas, float cx, float cy, float r) {
-        mIconPaint.setColor(0xFFFFFFFF);
-        mIconPaint.setStyle(Paint.Style.STROKE);
-        mIconPaint.setStrokeWidth(Math.max(1.6f, r * 0.12f));
-        mOval.set(cx - r * 0.62f, cy - r * 0.34f, cx + r * 0.18f, cy + r * 0.34f);
-        canvas.drawRoundRect(mOval, r * 0.10f, r * 0.10f, mIconPaint);
-        mPath.reset();
-        mPath.moveTo(cx + r * 0.18f, cy - r * 0.10f);
-        mPath.lineTo(cx + r * 0.60f, cy - r * 0.32f);
-        mPath.lineTo(cx + r * 0.60f, cy + r * 0.32f);
-        mPath.lineTo(cx + r * 0.18f, cy + r * 0.10f);
-        mPath.close();
+    private void drawScreenRecord(Canvas canvas, float cx, float cy, float r, int alpha) {
+        // DC_SYSUI ic_quick_screen_record (1:1) + a red dot that fades in while
+        // the recording tile is on
+        float box = r * 1.95f;
         mIconPaint.setStyle(Paint.Style.FILL);
-        canvas.drawPath(mPath, mIconPaint);
+        mIconPaint.setColor(mIconColor);
+        mIconPaint.setAlpha(alpha);
+        QsIcons.drawTile(canvas, QsToggles.TILE_SCREEN_RECORD, cx, cy, box, mIconPaint);
+        float p = clamp01(mOnProgress);
+        if (p > 0.01f) {
+            // lens centre inside the DC vector is (40.168, 45.767) of 90x90
+            float lx = cx - box * 0.5f + box * (40.168f / 90f);
+            float ly = cy - box * 0.5f + box * (45.767f / 90f);
+            mIconPaint.setColor(0xFFFF3B30);
+            mIconPaint.setAlpha((int) (alpha * (0.35f + 0.65f * p)));
+            canvas.drawCircle(lx, ly, box * 0.075f * (0.75f + 0.45f * p), mIconPaint);
+        }
+        mIconPaint.setColor(mIconColor);
+        mIconPaint.setAlpha(alpha);
     }
 
-    private void drawEye(Canvas canvas, float cx, float cy, float r) {
-        mIconPaint.setColor(0xFFFFFFFF);
+    /** Light rays above the torch; length/alpha follow the on-progress. */
+    private void drawFlashlightRays(Canvas canvas, float cx, float cy, float r, int alpha,
+            float progress) {
+        float p = clamp01(progress);
+        if (p <= 0.01f) {
+            return;
+        }
+        mIconPaint.setColor(mIconColor);
         mIconPaint.setStyle(Paint.Style.STROKE);
-        mIconPaint.setStrokeWidth(Math.max(1.6f, r * 0.12f));
-        mOval.set(cx - r * 0.62f, cy - r * 0.36f, cx + r * 0.62f, cy + r * 0.36f);
-        canvas.drawOval(mOval, mIconPaint);
-        mIconPaint.setStyle(Paint.Style.FILL);
-        canvas.drawCircle(cx, cy, r * 0.17f, mIconPaint);
+        mIconPaint.setStrokeWidth(Math.max(1.2f, r * 0.085f));
+        mIconPaint.setAlpha((int) (alpha * (0.25f + 0.75f * p)));
+        float grow = r * 0.30f * p;
+        float lift = r * 0.26f * p;
+        canvas.drawLine(cx, cy - r * 0.72f, cx, cy - r * 0.72f - grow, mIconPaint);
+        canvas.drawLine(cx - r * 0.22f, cy - r * 0.66f,
+                cx - r * 0.22f - r * 0.18f * p, cy - r * 0.66f - lift * 0.75f, mIconPaint);
+        canvas.drawLine(cx + r * 0.22f, cy - r * 0.66f,
+                cx + r * 0.22f + r * 0.18f * p, cy - r * 0.66f - lift * 0.75f, mIconPaint);
+        mIconPaint.setAlpha(alpha);
     }
+
+
+    private void drawEye(Canvas canvas, float cx, float cy, float r, int alpha) {
+        float open = clamp01(mOnProgress);
+        float edge = r * 0.74f;
+        float bend = r * (0.34f + 0.32f * open);
+        mIconPaint.setColor(mIconColor);
+        mIconPaint.setAlpha(alpha);
+        mIconPaint.setStyle(Paint.Style.STROKE);
+        mIconPaint.setStrokeWidth(Math.max(1.6f, r * 0.115f));
+        mPath.reset();
+        mPath.moveTo(cx - edge, cy);
+        mPath.cubicTo(cx - r * 0.38f, cy + bend, cx + r * 0.38f, cy + bend, cx + edge, cy);
+        canvas.drawPath(mPath, mIconPaint);
+
+        float lashes = Math.max(0f, 1f - 2f * open);
+        if (lashes > 0f) {
+            mIconPaint.setAlpha(scaledAlpha(alpha, lashes));
+            for (int i = -1; i <= 1; i++) {
+                float x = cx + i * r * 0.30f;
+                float y = cy + bend * (i == 0 ? 0.75f : 0.64f);
+                canvas.drawLine(x, y, x + i * r * 0.10f, y + r * 0.15f, mIconPaint);
+            }
+        }
+        if (open > 0f) {
+            float lift = r * 0.66f * open;
+            mPath.reset();
+            mPath.moveTo(cx - edge, cy);
+            mPath.cubicTo(cx - r * 0.38f, cy - lift, cx + r * 0.38f, cy - lift, cx + edge, cy);
+            mIconPaint.setAlpha(scaledAlpha(alpha, Math.min(1f, 2f * open)));
+            canvas.drawPath(mPath, mIconPaint);
+            mIconPaint.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(cx, cy, r * 0.20f * open, mIconPaint);
+        }
+        mIconPaint.setAlpha(alpha);
+    }
+
 
     private void drawAirplane(Canvas canvas, float cx, float cy, float r) {
         mPath.reset();
@@ -795,7 +791,7 @@ public class GlassTileView extends View {
     }
 
     private void drawRotation(Canvas canvas, float cx, float cy, float r) {
-        mIconPaint.setColor(0xFFFFFFFF);
+        mIconPaint.setColor(mIconColor);
         mIconPaint.setStyle(Paint.Style.STROKE);
         mIconPaint.setStrokeWidth(Math.max(1.6f, r * 0.12f));
         if (mOn) {
@@ -838,16 +834,34 @@ public class GlassTileView extends View {
         canvas.drawPath(mPath, mIconPaint);
     }
 
-    private void drawSun(Canvas canvas, float cx, float cy, float r) {
+    /** Keep-screen-on: the sun rotates slightly and its rays grow while turning on. */
+    private void drawSun(Canvas canvas, float cx, float cy, float r, int alpha) {
+        float p = clamp01(mOnProgress);
+        mIconPaint.setColor(mIconColor);
+        mIconPaint.setAlpha(alpha);
         mIconPaint.setStyle(Paint.Style.FILL);
-        canvas.drawCircle(cx, cy, r * 0.30f, mIconPaint);
+        canvas.drawCircle(cx, cy, r * (0.28f + 0.05f * p), mIconPaint);
         mIconPaint.setStyle(Paint.Style.STROKE);
+        mIconPaint.setStrokeWidth(Math.max(1.4f, r * 0.10f));
+        mIconPaint.setStrokeCap(Paint.Cap.ROUND);
+        float spin = p * 0.30f;
         for (int i = 0; i < 8; i++) {
-            double angle = Math.toRadians(i * 45);
+            double angle = Math.toRadians(i * 45) + spin;
             float cos = (float) Math.cos(angle);
             float sin = (float) Math.sin(angle);
-            canvas.drawLine(cx + cos * r * 0.46f, cy + sin * r * 0.46f,
-                    cx + cos * r * 0.70f, cy + sin * r * 0.70f, mIconPaint);
+            float r0 = r * (0.46f + 0.06f * p);
+            float r1 = r * (0.62f + 0.22f * p);
+            mIconPaint.setAlpha(i % 2 == 0 ? alpha : (int) (alpha * (0.45f + 0.55f * p)));
+            canvas.drawLine(cx + cos * r0, cy + sin * r0, cx + cos * r1, cy + sin * r1,
+                    mIconPaint);
         }
+        mIconPaint.setAlpha(alpha);
+    }
+
+    private static float clamp01(float v) {
+        if (v < 0f) {
+            return 0f;
+        }
+        return v > 1f ? 1f : v;
     }
 }

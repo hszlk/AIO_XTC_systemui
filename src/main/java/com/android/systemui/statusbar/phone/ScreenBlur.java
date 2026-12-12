@@ -2,6 +2,8 @@ package com.android.systemui.statusbar.phone;
 
 import android.graphics.Bitmap;
 import android.graphics.Rect;
+import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.lang.reflect.Method;
@@ -33,6 +35,162 @@ public final class ScreenBlur {
     private ScreenBlur() {
     }
 
+    static Bitmap captureSharpFrame(android.content.Context context, int width, int height,
+            long deadline) {
+        if (width <= 0 || height <= 0 || !canCapture(deadline)) return null;
+        Bitmap shot = softwareFrame(capture(width, height));
+        if (shot != null) return shot;
+
+        if (Build.VERSION.SDK_INT >= 30 && canCapture(deadline)) {
+            waitForFrame();
+            if (canCapture(deadline)) {
+                shot = softwareFrame(capture(width, height));
+                if (shot != null) return shot;
+            }
+        }
+        return context != null && canCapture(deadline)
+                ? captureViaMirror(context, width, height, deadline) : null;
+    }
+
+    private static boolean canCapture(long deadline) {
+        return !Thread.currentThread().isInterrupted() && SystemClock.uptimeMillis() < deadline;
+    }
+
+    private static void waitForFrame() {
+        try {
+            Thread.sleep(16L);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static Bitmap softwareFrame(Bitmap shot) {
+        if (shot == null) return null;
+        if (shot.getConfig() == Bitmap.Config.HARDWARE) {
+            Bitmap hardware = shot;
+            try {
+                shot = hardware.copy(Bitmap.Config.ARGB_8888, false);
+            } finally {
+                hardware.recycle();
+            }
+        }
+        if (shot == null || hasImageContent(shot)) return shot;
+        shot.recycle();
+        return null;
+    }
+
+    private static boolean hasImageContent(Bitmap bitmap) {
+        int width = bitmap.getWidth();
+        int height = bitmap.getHeight();
+        for (int row = 0; row <= 16; row++) {
+            int y = row * (height - 1) / 16;
+            for (int col = 0; col <= 16; col++) {
+                int x = col * (width - 1) / 16;
+                int color = bitmap.getPixel(x, y);
+                if ((color >>> 24) != 0 && (color & 0x00ffffff) != 0) return true;
+            }
+        }
+        return false;
+    }
+
+    static Bitmap blurFrame(Bitmap sharp) {
+        // One pass on the reduced snapshot also feeds the independent control blur.
+        return blurShot(sharp, sharp.getWidth(), sharp.getHeight(), 4, 1);
+    }
+
+    static Bitmap fitImage(Bitmap image, int width, int height) {
+        float scale = Math.max((float) width / image.getWidth(),
+                (float) height / image.getHeight());
+        float x = (width - image.getWidth() * scale) / 2f;
+        float y = (height - image.getHeight() * scale) / 2f;
+        Bitmap output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(output);
+        canvas.drawColor(0xFF15191D);
+        canvas.drawBitmap(image, null, new android.graphics.RectF(x, y, width - x, height - y),
+                new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+        return output;
+    }
+
+    /** Mirror-based capture: no hidden API, failures are ordinary exceptions. */
+    private static Bitmap captureViaMirror(android.content.Context context, int width, int height,
+            long deadline) {
+        android.media.ImageReader reader = null;
+        android.hardware.display.VirtualDisplay display = null;
+        try {
+            android.hardware.display.DisplayManager dm =
+                    (android.hardware.display.DisplayManager)
+                            context.getSystemService(android.content.Context.DISPLAY_SERVICE);
+            if (dm == null) {
+                return null;
+            }
+            int dpi = context.getResources().getDisplayMetrics().densityDpi;
+            reader = android.media.ImageReader.newInstance(width, height,
+                    android.graphics.PixelFormat.RGBA_8888, 2);
+            display = dm.createVirtualDisplay("xtc-panel-blur", width, height, dpi,
+                    reader.getSurface(),
+                    android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR);
+            if (display == null) {
+                return null;
+            }
+            while (canCapture(deadline)) {
+                try (android.media.Image image = reader.acquireLatestImage()) {
+                    if (image != null) {
+                        Bitmap frame = softwareFrame(copyImage(image, width, height));
+                        if (frame != null) return frame;
+                    }
+                }
+                waitForFrame();
+            }
+            return null;
+        } catch (Throwable t) {
+            Log.w(TAG, "mirror capture failed: " + t);
+            return null;
+        } finally {
+            if (display != null) {
+                try {
+                    display.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (reader != null) {
+                try {
+                    reader.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static Bitmap copyImage(android.media.Image image, int width, int height) {
+        android.media.Image.Plane[] planes = image.getPlanes();
+        if (planes.length == 0 || planes[0].getPixelStride() != 4) return null;
+
+        java.nio.ByteBuffer source = planes[0].getBuffer();
+        int rowStride = planes[0].getRowStride();
+        int rowBytes = width * 4;
+        int start = source.position();
+        int limit = source.limit();
+        if (rowStride < rowBytes || limit - start < (height - 1) * rowStride + rowBytes) {
+            return null;
+        }
+
+        java.nio.ByteBuffer pixels = source;
+        if (rowStride != rowBytes) {
+            pixels = java.nio.ByteBuffer.allocate(rowBytes * height);
+            for (int row = 0; row < height; row++) {
+                int offset = start + row * rowStride;
+                source.limit(limit);
+                source.position(offset);
+                source.limit(offset + rowBytes);
+                pixels.put(source);
+            }
+            pixels.flip();
+        }
+        Bitmap result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        result.copyPixelsFromBuffer(pixels);
+        return result;
+    }
+
     /**
      * Captures the current screen into a blurred bitmap of roughly
      * {@code width x height} pixels.  Returns null when capture is unavailable
@@ -46,33 +204,40 @@ public final class ScreenBlur {
         if (shot == null) {
             return null;
         }
-        // SurfaceControl.screenshot() returns an IMMUTABLE bitmap (and its
-        // config may be RGB_565 on some panels).  Bitmap.setPixels() throws
-        // IllegalStateException on such bitmaps, which used to crash SystemUI
-        // on the first pull-down - so always repaint the capture into a fresh
-        // mutable ARGB_8888 bitmap of exactly the wanted size.
+        try {
+            return blurShot(shot, width, height);
+        } finally {
+            shot.recycle();
+        }
+    }
+
+    /** Repaints the capture into a mutable ARGB bitmap and box-blurs it. */
+    private static Bitmap blurShot(Bitmap shot, int width, int height) {
+        return blurShot(shot, width, height, 2, 2);
+    }
+
+    private static Bitmap blurShot(Bitmap shot, int width, int height, int radius, int passes) {
         Bitmap argb = null;
         try {
             argb = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             android.graphics.Canvas canvas = new android.graphics.Canvas(argb);
             android.graphics.Paint paint = new android.graphics.Paint(
                     android.graphics.Paint.FILTER_BITMAP_FLAG);
-            canvas.drawBitmap(shot, null,
-                    new android.graphics.Rect(0, 0, width, height), paint);
+            canvas.drawBitmap(shot, null, new Rect(0, 0, width, height), paint);
         } catch (Throwable t) {
             Log.w(TAG, "cannot copy capture into a mutable bitmap: " + t);
-            argb = null;
-        } finally {
-            shot.recycle();
+            if (argb != null) {
+                argb.recycle();
+            }
+            return null;
         }
         if (argb == null) {
             return null;
         }
         try {
-            // two separable box blur passes approximate a gaussian closely enough;
-            // radius 3 keeps the frame readable while the glass zoom shows the edges
-            boxBlur(argb, 2);
-            boxBlur(argb, 2);
+            for (int i = 0; i < passes; i++) {
+                boxBlur(argb, radius);
+            }
         } catch (Throwable t) {
             Log.w(TAG, "blur failed: " + t);
             argb.recycle();
@@ -81,14 +246,88 @@ public final class ScreenBlur {
         return argb;
     }
 
-    private static Bitmap capture(int width, int height) {
-        // SurfaceControl.screenshot overloads across releases:
-        //   screenshot(Rect, int, int, int), screenshot(int, int, int), screenshot(int, int)
+    /** Display-size Rect used as sourceCrop: API 30 JNI dereferences it, null aborts. */
+    private static Rect displayRect() {
+        try {
+            android.util.DisplayMetrics dm =
+                    android.content.res.Resources.getSystem().getDisplayMetrics();
+            int w = Math.max(1, dm.widthPixels);
+            int h = Math.max(1, dm.heightPixels);
+            return new Rect(0, 0, w, h);
+        } catch (Throwable t) {
+            return new Rect(0, 0, 1, 1);
+        }
+    }
+
+    /** Real display token; getInternalDisplayToken() may be null, then try physical ids. */
+    private static Object resolveDisplayToken() {
         try {
             Class<?> sc = Class.forName("android.view.SurfaceControl");
             try {
+                Method m = sc.getDeclaredMethod("getInternalDisplayToken");
+                m.setAccessible(true);
+                Object t = m.invoke(null);
+                if (t != null) {
+                    Log.i(TAG, "display token: internal " + t);
+                    return t;
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method gpt = sc.getDeclaredMethod("getPhysicalDisplayToken", long.class);
+                gpt.setAccessible(true);
+                for (long id = 0; id <= 3; id++) {
+                    try {
+                        Object t = gpt.invoke(null, id);
+                        if (t != null) {
+                            Log.i(TAG, "display token: physical[" + id + "] " + t);
+                            return t;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "getPhysicalDisplayToken unavailable: " + t);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "token resolve failed: " + t);
+        }
+        return null;
+    }
+
+    private static Bitmap capture(int width, int height) {
+        final Rect crop = displayRect();
+        final int sdk = android.os.Build.VERSION.SDK_INT;
+        Log.i(TAG, "capture " + width + "x" + height + " crop=" + crop + " sdk=" + sdk);
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            Object token = resolveDisplayToken();
+
+            // API 30+: nativeScreenshot needs a NON-NULL token AND a NON-NULL
+            // sourceCrop - a null Rect makes the JNI layer call GetIntField on
+            // null and abort the process (this is what killed SystemUI before).
+            if (token != null) {
+                try {
+                    Method ns = sc.getDeclaredMethod("nativeScreenshot",
+                            Class.forName("android.os.IBinder"), Rect.class,
+                            int.class, int.class, boolean.class, int.class, boolean.class);
+                    ns.setAccessible(true);
+                    Object bmp = ns.invoke(null, token, crop, width, height, false, 0, false);
+                    if (bmp instanceof Bitmap) {
+                        return (Bitmap) bmp;
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "nativeScreenshot failed: " + t);
+                }
+            } else if (sdk >= 30) {
+                Log.i(TAG, "no display token on API" + sdk + ", blur skipped");
+                return null;
+            }
+
+            // All remaining overloads: pass the REAL rect, never null.
+            try {
                 Method m = sc.getMethod("screenshot", Rect.class, int.class, int.class, int.class);
-                Object bmp = m.invoke(null, null, width, height, 0);
+                Object bmp = m.invoke(null, crop, width, height, 0);
                 if (bmp instanceof Bitmap) {
                     return (Bitmap) bmp;
                 }
@@ -115,7 +354,6 @@ public final class ScreenBlur {
         }
         return null;
     }
-
     /** In-place separable box blur (two passes: horizontal then vertical). */
     private static void boxBlur(Bitmap bitmap, int radius) {
         if (radius <= 0 || bitmap == null || bitmap.isRecycled() || !bitmap.isMutable()) {

@@ -12,6 +12,8 @@ import android.os.Process;
 import android.os.Trace;
 import android.util.Log;
 
+import com.android.systemui.flashlight.TorchFlipGuard;
+
 import java.io.BufferedReader;
 import java.io.FileReader;
 import java.lang.reflect.Method;
@@ -85,6 +87,7 @@ public class SystemUIApplication extends Application implements SysUiServiceProv
         BootStamp.ensure(this);
         SystemUIFactory.createFromContext(this);
         if (Process.myUid() == Process.SYSTEM_UID) {
+            if (!isSubProcessOf(this)) TorchFlipGuard.recover(this);
             IntentFilter filter = new IntentFilter(Intent.ACTION_BOOT_COMPLETED);
             filter.setPriority(BOOT_COMPLETED_PRIORITY);
             registerReceiver(new BroadcastReceiver() {
@@ -95,6 +98,7 @@ public class SystemUIApplication extends Application implements SysUiServiceProv
                     }
                     unregisterReceiver(this);
                     mBootCompleted = true;
+                    if (!isSubProcessOf(SystemUIApplication.this)) TorchFlipGuard.recover(context);
                     BootStamp.ensure(context);
                     if (mServicesStarted && mServices != null) {
                         for (SystemUI service : mServices) {

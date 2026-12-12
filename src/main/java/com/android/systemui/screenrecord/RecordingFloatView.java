@@ -2,36 +2,47 @@ package com.android.systemui.screenrecord;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
-import android.graphics.Color;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.animation.PathInterpolator;
 import android.widget.Chronometer;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.TextView;
-
-import com.android.systemui.R;
 
 /**
- * Floating recording indicator content, built in code (no new layout resource).
+ * Floating recording indicator content, built entirely in code.
  *
- * Original APK logic (RecordingFloatView): inflate layout_recording_float_view,
- * find iv_tips_icon (red dot) + tv_tips (Chronometer), breathing alpha animation,
- * text-swap transition when switching between "recording" and "saved" states.
- * This reimplementation keeps the same visual model - red dot + chronometer +
- * a small stop hint - but constructs the view hierarchy programmatically so the
- * rebuild does not depend on the vendor private widgets (no extra resource).
+ * <p>Vendor reference ({@code RecordingFloatView}): a white pill inflated from
+ * {@code layout_recording_float_view} containing a red dot
+ * ({@code iv_tips_icon}) and a {@link Chronometer} ({@code tv_tips}), with a
+ * breathing (alpha) animation on the dot and a text swap when the state changes
+ * from "recording" to "saving"/"saved". This rebuild draws the same visuals
+ * without adding (or depending on) layout/drawable resources:</p>
+ * <ul>
+ *   <li>the red dot is a Canvas-drawn circle ({@link DotView});</li>
+ *   <li>the pill background is a code-created {@link GradientDrawable};</li>
+ *   <li>the timer is a framework {@link Chronometer}, with a square stop icon.</li>
+ * </ul>
+ *
+ * <p>The window itself is owned by {@link RecordingFloatController}, which makes
+ * the pill draggable and treats a tap as "stop recording".</p>
  */
 public class RecordingFloatView extends LinearLayout {
 
     private static final long BREATHE_DURATION_MS = 1500L;
     private static final float BREATHE_MIN_ALPHA = 0.35f;
 
-    private final ImageView mDot;
+    private static final int COLOR_PILL = 0xF2FFFFFF;
+    private static final int COLOR_DOT = 0xFFFF3B30;
+    private static final int COLOR_TEXT = 0xFF000000;
+
+    private final DotView mDot;
     private final Chronometer mClock;
-    private final TextView mAction;
+    private final View mStopIcon;
 
     private ValueAnimator mBreathe;
 
@@ -41,47 +52,50 @@ public class RecordingFloatView extends LinearLayout {
         setGravity(Gravity.CENTER_VERTICAL);
         setClipToPadding(false);
 
-        int padStart = dimenPx(context, R.dimen.recording_float_view_padding_start);
-        int padEnd = dimenPx(context, R.dimen.recording_float_view_padding_end);
-        int padVertical = dimenPx(context, R.dimen.recording_float_view_padding_vertical);
-        setPadding(padStart, padVertical, padEnd, padVertical);
-        int elevation = dimenPx(context, R.dimen.recording_float_view_elevation);
-        setElevation(elevation);
-        setBackgroundResource(R.drawable.recording_float_view_background);
+        int padHorizontal = dp(context, 7f);
+        int padVertical = dp(context, 2f);
+        setPadding(padHorizontal, padVertical, padHorizontal, padVertical);
+        setMinimumHeight(dp(context, 24f));
+        setElevation(dp(context, 4f));
+        setBackground(createPillBackground(context));
 
-        int iconSize = dimenPx(context, R.dimen.recording_float_view_icon_size);
-        mDot = new ImageView(context);
-        mDot.setImageResource(R.drawable.screen_recording_red);
-        mDot.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        LayoutParams dotParams = new LayoutParams(iconSize, iconSize);
+        int dotSize = dp(context, 7f);
+        mDot = new DotView(context);
+        LayoutParams dotParams = new LayoutParams(dotSize, dotSize);
         addView(mDot, dotParams);
 
         mClock = new Chronometer(context);
         mClock.setFormat("%s");
-        // the vendor pill background is white; dark text is required
-        mClock.setTextColor(0xFF000000);
-        mClock.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        mClock.setTextSize(TypedValue.COMPLEX_UNIT_PX,
-                context.getResources().getDimension(R.dimen.recording_float_view_text_size));
+        mClock.setTextColor(COLOR_TEXT);
+        mClock.setTypeface(Typeface.DEFAULT_BOLD);
+        mClock.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         LayoutParams clockParams = new LayoutParams(LayoutParams.WRAP_CONTENT,
                 LayoutParams.WRAP_CONTENT);
-        clockParams.setMarginStart(dimenPx(context, R.dimen.recording_float_text_margin_start));
+        clockParams.setMarginStart(dp(context, 4f));
         addView(mClock, clockParams);
 
-        mAction = new TextView(context);
-        mAction.setText("停止");
-        mAction.setTextColor(0xFF000000);
-        mAction.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        mAction.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        mAction.setAlpha(0.7f);
-        LayoutParams actionParams = new LayoutParams(LayoutParams.WRAP_CONTENT,
-                LayoutParams.WRAP_CONTENT);
-        actionParams.setMarginStart(dimenPx(context, R.dimen.recording_float_text_margin_start));
-        addView(mAction, actionParams);
+        mStopIcon = new View(context);
+        GradientDrawable stopBackground = new GradientDrawable();
+        stopBackground.setColor(COLOR_TEXT);
+        stopBackground.setCornerRadius(dp(context, 1.5f));
+        mStopIcon.setBackground(stopBackground);
+        int stopSize = dp(context, 8f);
+        LayoutParams stopParams = new LayoutParams(stopSize, stopSize);
+        stopParams.setMarginStart(dp(context, 5f));
+        addView(mStopIcon, stopParams);
     }
 
-    private static int dimenPx(Context context, int resId) {
-        return context.getResources().getDimensionPixelSize(resId);
+    private static GradientDrawable createPillBackground(Context context) {
+        GradientDrawable background = new GradientDrawable();
+        background.setShape(GradientDrawable.RECTANGLE);
+        background.setCornerRadius(dp(context, 22f));
+        background.setColor(COLOR_PILL);
+        return background;
+    }
+
+    private static int dp(Context context, float value) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
+                context.getResources().getDisplayMetrics()));
     }
 
     /** Starts the chronometer at the given elapsed-realtime base and breathes. */
@@ -89,7 +103,7 @@ public class RecordingFloatView extends LinearLayout {
         mClock.setVisibility(View.VISIBLE);
         mClock.setBase(baseElapsedRealtime);
         mClock.start();
-        showActionHint(false);
+        mStopIcon.setVisibility(View.VISIBLE);
         startBreathing();
     }
 
@@ -104,12 +118,8 @@ public class RecordingFloatView extends LinearLayout {
         mClock.stop();
         mClock.setVisibility(View.VISIBLE);
         mClock.setText(text == null ? "" : text);
+        mStopIcon.setVisibility(View.GONE);
         startBreathingStop();
-    }
-
-    /** Hides the "停止" hint while a message is shown. */
-    public void showActionHint(boolean show) {
-        mAction.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
     private void startBreathing() {
@@ -148,5 +158,24 @@ public class RecordingFloatView extends LinearLayout {
         stopBreathing();
         mClock.stop();
         super.onDetachedFromWindow();
+    }
+
+    /** Canvas-drawn red recording dot (replaces the drawable resource). */
+    private static final class DotView extends View {
+
+        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        DotView(Context context) {
+            super(context);
+            mPaint.setStyle(Paint.Style.FILL);
+            mPaint.setColor(COLOR_DOT);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float radius = Math.min(getWidth(), getHeight()) / 2f;
+            canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, radius, mPaint);
+        }
     }
 }

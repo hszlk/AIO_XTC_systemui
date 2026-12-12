@@ -5,11 +5,16 @@ import android.graphics.Color;
 import android.graphics.Point;
 import android.util.AttributeSet;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+
+import com.android.systemui.statusbar.phone.XTCPanelView;
 
 /**
  * Pull-down content panel, laid out following the user's latest mock:
@@ -37,15 +42,28 @@ public class QSPanel extends LinearLayout {
     /** Side inset in dp: matches the header row's layout_marginStart (5dp). */
     private static final int SIDE_INSET_DP = 3;
     private static final int TOP_INSET_DP = 2;
-    private static final int BOTTOM_INSET_DP = 4;
+    private static final int BOTTOM_INSET_DP = 18;
     private static final int GAP_DP = 2;
 
     private MusicCardView mMusicCard;
+    private int mMusicPosition;
+    private int mMusicDragPointer = -1;
+    private QsOutCanScrollView mMusicDragScroll;
+    private boolean mMusicDragging;
+    private float mMusicDragDownX, mMusicDragDownY, mMusicDragY;
+    private int mMusicDragScrollY, mMusicDragViewportTop;
+    private int mMusicDropBetween, mMusicDropAboveShortcuts, mMusicDropBottom;
+    private final Runnable mMusicLongPress = this::beginMusicDrag;
+    private final Runnable mMusicEdgeScroll = this::scrollWhileDraggingMusic;
+    private LinearLayout mQuickRow;
     private NowPlayingController mNowPlaying;
     private VerticalSeekBar mBrightnessBar;
     private VerticalSeekBar mVolumeBar;
     private BrightnessController mBrightnessController;
+    private BrightnessMotion mBrightnessMotion;
+    private int mObservedBrightness = -1;
     private VolumeController mVolumeController;
+    private VerticalSeekBar.OnChangeListener mMediaVolumeChangeListener;
     private QsToggles mToggles;
     /** slot -> tile function index (slot 0-3 = quick cube, 4-11 = the two rows). */
     private final int[] mSlotTile = new int[QsToggles.TILE_COUNT];
@@ -56,9 +74,10 @@ public class QSPanel extends LinearLayout {
     private boolean mEditMode;
     private boolean mSignaturesPending;
     private VerticalSeekBar mMagnifiedBar;
+    private VerticalSeekBar mMagnifiedMediaBar;
     /** Volume magnify shows THREE streams: media | system | alarm (user spec). */
     private android.widget.LinearLayout mMagnifyVolumeTrio;
-    private View mMagnifyScrim;
+    private android.widget.FrameLayout mMagnifyOverlay;
     private BoostBallView mBrightBoostBall;
     private BoostBallView mDarkBoostBall;
     private BoostBallView mMagnifyLeftBall;
@@ -75,15 +94,19 @@ public class QSPanel extends LinearLayout {
     private int mHoverSlot = -1;
     private int mHoverFromSlot = -1;
     private android.widget.TextView mSaveButton;
-    private LinearLayout mExtraRow;
-    private android.widget.TextView mDarkButton;
-    private android.widget.TextView mBgButton;
-    private boolean mDarkMode;
+    private android.widget.TextView mSettingsButton;
+    private PanelSettingsView mSettingsView;
     private boolean mExpanded;
+    private boolean mControlObserversActive;
     private boolean mSetup;
+    private final int mPanelMode;
+    private StockQuickSettings mStock;
+    private CardQuickSettings mCard;
     /** Bottom two shortcut rows + their geometry, needed by the edit-mode captions. */
     private LinearLayout mTileRowTop;
     private LinearLayout mTileRowBottom;
+    private AppShortcutsView mAppShortcuts;
+    private AppShortcutsView.Picker mAppPicker;
     private int mTileRowH;
     private int mTileDiameter;
     private int mTileRowGap;
@@ -94,6 +117,7 @@ public class QSPanel extends LinearLayout {
 
     public QSPanel(Context context, AttributeSet attrs) {
         super(context, attrs);
+        mPanelMode = PanelAppearance.get(context).panelMode();
         setOrientation(VERTICAL);
         setBackgroundColor(Color.TRANSPARENT);
         setClipChildren(false);
@@ -104,8 +128,43 @@ public class QSPanel extends LinearLayout {
         return mExpanded;
     }
 
+    public boolean isStockMode() {
+        return mPanelMode == PanelAppearance.MODE_STOCK;
+    }
+
+    public int panelMode() {
+        return mPanelMode;
+    }
+
+    public void releaseIdleCaches() {
+        if (mExpanded) return;
+        if (mAppShortcuts != null) mAppShortcuts.releaseIdleIcons();
+    }
+
+    public void setMusicAnimationPaused(boolean paused) {
+        if (mMusicCard != null) {
+            mMusicCard.setAnimationPaused(paused);
+        }
+    }
+
     public void setExpanded(boolean expanded) {
+        boolean opening = expanded && !mExpanded;
         mExpanded = expanded;
+        if (mPanelMode != PanelAppearance.MODE_GLASS) {
+            if (!expanded) closePanelSettings();
+            if (mStock != null) mStock.setActive(expanded && isAttachedToWindow());
+            if (mCard != null) mCard.setActive(expanded && isAttachedToWindow());
+            return;
+        }
+        if (mBrightnessMotion != null) mBrightnessMotion.listen(expanded && isAttachedToWindow());
+        if (!expanded && mEditMode) {
+            closePanelSettings();
+            exitEditMode();
+        }
+        setControlObserversActive(expanded && isAttachedToWindow());
+        if (opening && mAppShortcuts != null) {
+            mAppShortcuts.loadSavedApps();
+        }
         if (mMusicCard != null) {
             mMusicCard.setActive(expanded);
         }
@@ -125,6 +184,27 @@ public class QSPanel extends LinearLayout {
             return;
         }
         mSetup = true;
+        if (isStockMode()) {
+            mStock = new StockQuickSettings(getContext(), this::openPanelSettings,
+                    this::collapsePanel);
+            addView(mStock, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        if (mPanelMode == PanelAppearance.MODE_GOOGLE) {
+            int headerHeight;
+            try {
+                headerHeight = getResources().getDimensionPixelSize(
+                        com.android.systemui.R.dimen.xtc_status_bar_height);
+            } catch (RuntimeException ignored) {
+                headerHeight = Math.round(14 * getResources().getDisplayMetrics().density);
+            }
+            // The header overlays the scroll page and scrolls away with it.
+            setPadding(0, headerHeight, 0, 0);
+            mCard = new CardQuickSettings(getContext(), this::openPanelSettings,
+                    this::collapsePanel);
+            addView(mCard, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            return;
+        }
         for (int i = 0; i < mSlotTile.length; i++) {
             mSlotTile[i] = i;
         }
@@ -172,6 +252,7 @@ public class QSPanel extends LinearLayout {
 
         // ---- row 2: quick cube (4 balls) + brightness + volume
         LinearLayout mid = new LinearLayout(ctx);
+        mQuickRow = mid;
         mid.setOrientation(HORIZONTAL);
         mid.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(
@@ -192,7 +273,6 @@ public class QSPanel extends LinearLayout {
         addCubeRow(ctx, cube, 2);
 
         mBrightnessBar = new VerticalSeekBar(ctx);
-        mBrightnessBar.setLabel("亮度");
         mBrightnessBar.setIcon(VerticalSeekBar.ICON_BRIGHTNESS);
         mBrightnessBar.setOnMagnifyListener(new VerticalSeekBar.OnMagnifyListener() {
             @Override
@@ -206,7 +286,6 @@ public class QSPanel extends LinearLayout {
         mid.addView(mBrightnessBar, brightnessLp);
 
         mVolumeBar = new VerticalSeekBar(ctx);
-        mVolumeBar.setLabel("音量");
         mVolumeBar.setIcon(VerticalSeekBar.ICON_VOLUME);
         // the bottom icon cycles mute / vibrate / ring / ring+vibrate (tappable)
         mVolumeBar.setRingerIconEnabled(true);
@@ -228,33 +307,28 @@ public class QSPanel extends LinearLayout {
         mTileRowGap = rowGap;
         mTileRowTop = buildTileRow(ctx, 4, contentW, tileRowH);
         mTileRowBottom = buildTileRow(ctx, 8, contentW, tileRowH);
+        publishBottomRowBounds();
         addView(mTileRowTop, rowParams(rowGap, tileRowH));
         addView(mTileRowBottom, rowParams(rowGap, tileRowH));
+        mAppShortcuts = new AppShortcutsView(ctx, this::openAppPicker, this::collapsePanel, () -> {
+            if (!mEditMode) enterEditMode(null);
+        });
+        addView(mAppShortcuts, rowParams(rowGap, Math.round(36 * density)));
 
         // ---- controllers
         mBrightnessController = new BrightnessController(ctx);
+        mBrightnessMotion = new BrightnessMotion(this);
         mVolumeController = new VolumeController(ctx);
         mBrightnessBar.setMax(mBrightnessController.getMax());
         mBrightnessBar.setOnChangeListener(new VerticalSeekBar.OnChangeListener() {
             @Override
             public void onProgressChanged(VerticalSeekBar bar, int progress, boolean fromUser) {
                 if (fromUser) {
-                    mBrightnessController.setBrightness(progress);
+                    setManualBrightness(bar, progress);
                 }
             }
         });
-        // yellow SAVE button shown only in the drag-edit mode
-        mSaveButton = new android.widget.TextView(ctx);
-        mSaveButton.setText("保存");
-        mSaveButton.setTextColor(0xFF2B2B2B);
-        mSaveButton.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f);
-        mSaveButton.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        mSaveButton.setGravity(android.view.Gravity.CENTER);
-        android.graphics.drawable.GradientDrawable saveBg =
-                new android.graphics.drawable.GradientDrawable();
-        saveBg.setColor(0xFFFFD54F);
-        saveBg.setCornerRadius(Math.round(16 * density));
-        mSaveButton.setBackground(saveBg);
+        mSaveButton = new GlassBarButton(ctx, "保存", 14f);
         mSaveButton.setVisibility(android.view.View.GONE);
         mSaveButton.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -269,59 +343,42 @@ public class QSPanel extends LinearLayout {
         saveLp.rightMargin = Math.round(36 * density);
         addView(mSaveButton, saveLp);
 
-        // edit-mode extra row: [ dark ] [ background ]
-        mExtraRow = new LinearLayout(ctx);
-        mExtraRow.setOrientation(HORIZONTAL);
-        mExtraRow.setVisibility(android.view.View.GONE);
-        mDarkButton = makeBarButton(ctx, "暗色", 0xFF444444);
-        mBgButton = makeBarButton(ctx, "背景", 0xFF9E9E9E);
-        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        half.rightMargin = Math.round(4 * density);
-        mExtraRow.addView(mDarkButton, half);
-        mExtraRow.addView(mBgButton, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        mSettingsButton = new GlassBarButton(ctx, "设置", 14f);
+        mSettingsButton.setVisibility(View.GONE);
         LinearLayout.LayoutParams extraLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Math.round(32 * density));
         extraLp.topMargin = Math.round(6 * density);
         extraLp.leftMargin = Math.round(36 * density);
         extraLp.rightMargin = Math.round(36 * density);
-        addView(mExtraRow, extraLp);
+        addView(mSettingsButton, extraLp);
+        mSettingsButton.setOnClickListener(view -> openPanelSettings());
+        mMusicPosition = PanelAppearance.get(getContext()).musicPosition();
+        placeMusicCard(mMusicPosition);
+        applyPanelSettings();
 
-        mDarkButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                toggleDarkMode();
-            }
-        });
-        mBgButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                pickCustomBackground();
-            }
-        });
-        mBgButton.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override
-            public boolean onLongClick(View v) {
-                clearCustomBackground();
-                return true;
-            }
-        });
-        mDarkMode = getContext().getSharedPreferences("panel_theme", Context.MODE_PRIVATE)
-                .getBoolean("dark", false);
-        PillBackground.setDarkMode(mDarkMode);
-        mDarkButton.setTextColor(mDarkMode ? 0xFF222222 : 0xFFFFFFFF);
-        setButtonColor(mDarkButton, mDarkMode ? 0xFFE0E0E0 : 0xFF444444);
-
-        mVolumeBar.setMax(mVolumeController.getMax());
-        mVolumeBar.setOnChangeListener(new VerticalSeekBar.OnChangeListener() {
+        mMediaVolumeChangeListener = new VerticalSeekBar.OnChangeListener() {
             @Override
             public void onProgressChanged(VerticalSeekBar bar, int progress, boolean fromUser) {
                 if (fromUser) {
                     mVolumeController.setVolume(progress);
                 }
             }
-        });
+        };
+        mVolumeBar.setOnChangeListener(mMediaVolumeChangeListener);
+    }
+
+    private void updateMediaVolumeBars(int value, int max) {
+        updateSlider(mVolumeBar, value, max);
+        if (mMagnifiedMediaBar != null) {
+            updateSlider(mMagnifiedMediaBar, value, max);
+        }
+    }
+
+    private static void updateSlider(VerticalSeekBar bar, int value, int max) {
+        if (bar.getMax() != max) {
+            bar.setMax(max);
+        }
+        bar.setProgress(value);
     }
 
     /** Adds a 2-tile horizontal row (2x2 grid) into the quick cube. */
@@ -356,6 +413,7 @@ public class QSPanel extends LinearLayout {
         tile.setOnTileDragListener(new GlassTileView.OnTileDragListener() {
             @Override
             public void onTileLongPress(GlassTileView t) {
+                if (mToggles != null) mToggles.cancelScreenRecordTap();
                 if (mEditMode) {
                     // already editing: this long-press just grabs the ball
                     mDragFromSlot = slot;
@@ -371,12 +429,22 @@ public class QSPanel extends LinearLayout {
                     openSettings(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS);
                     return;
                 }
-                if (tile == QsToggles.TILE_SCREEN_RECORD) {
-                    // user spec: long-press toggles the recording on/off
-                    if (mToggles != null) {
-                        mToggles.toggle(QsToggles.TILE_SCREEN_RECORD);
+                if (tile == QsToggles.TILE_FLASHLIGHT) {
+                    // Vendor legacy controller ignores long press.
+                    if (!com.android.systemui.flashlight.FlashlightTorchController
+                            .shouldUseTorch(getContext())) {
+                        return;
+                    }
+                    try {
+                        com.android.systemui.flashlight.FlashLightSOSDialog.requestShow(getContext());
+                    } catch (Throwable e) {
+                        android.util.Log.w("QSPanel", "open SOS failed: " + e);
                     }
                     collapsePanel();
+                    return;
+                }
+                if (tile == QsToggles.TILE_SCREEN_RECORD) {
+                    if (mToggles != null) mToggles.showRecordingAudioOptions(t);
                     return;
                 }
                 mDragFromSlot = slot;
@@ -459,15 +527,15 @@ public class QSPanel extends LinearLayout {
         if (mEditMode) {
             return; // editing: shortcuts are not clickable, only draggable
         }
+        if (tileIndex == QsToggles.TILE_SCREEN_RECORD) {
+            if (mToggles != null && mToggles.onScreenRecordTap()) collapsePanel();
+            return;
+        }
         if (mToggles != null) {
+            mToggles.cancelScreenRecordTap();
             mToggles.toggle(tileIndex);
         }
-        // Flashlight and screen recording open their own UI/activity; collapse the
-        // panel first so the overlay window does not cover them.
-        if (tileIndex == QsToggles.TILE_FLASHLIGHT
-                || tileIndex == QsToggles.TILE_SCREEN_RECORD) {
-            collapsePanel();
-        }
+        if (tileIndex == QsToggles.TILE_FLASHLIGHT) collapsePanel();
     }
 
     private LinearLayout.LayoutParams rowParams(int topGap, int rowH) {
@@ -516,7 +584,9 @@ public class QSPanel extends LinearLayout {
 
     /** Enters drag-edit mode: all tiles wobble, clicks are disabled. */
     private void enterEditMode(GlassTileView dragged) {
+        if (mToggles != null) mToggles.cancelScreenRecordTap();
         mEditMode = true;
+        mAnchorsReady = false;
         // the page keeps scrolling while editing; only collapsing the whole
         // panel is blocked (so a stray swipe cannot drop edit mode)
         com.android.systemui.statusbar.phone.XTCPanelView.setCollapseLocked(true);
@@ -534,16 +604,8 @@ public class QSPanel extends LinearLayout {
         if (mSaveButton != null) {
             mSaveButton.setVisibility(android.view.View.VISIBLE);
         }
-        if (mExtraRow != null) {
-            mExtraRow.setVisibility(android.view.View.VISIBLE);
-        }
-        try {
-            java.io.File bg = new java.io.File(getContext().getFilesDir(), "panel_bg.png");
-            setButtonColor(mBgButton, bg.exists() ? 0xFFFFFFFF : 0xFF9E9E9E);
-            if (mBgButton != null) {
-                mBgButton.setTextColor(bg.exists() ? 0xFF222222 : 0xFFFFFFFF);
-            }
-        } catch (Throwable ignored) {
+        if (mSettingsButton != null) {
+            mSettingsButton.setVisibility(View.VISIBLE);
         }
         // while editing, brightness/volume must not react to touches
         if (mBrightnessBar != null) {
@@ -560,6 +622,10 @@ public class QSPanel extends LinearLayout {
     /** Leaves drag-edit mode and persists the new order. */
     private void exitEditMode() {
         mEditMode = false;
+        finishMusicDrag(false);
+        mMusicCard.setEditing(false);
+        mAppShortcuts.setEditing(false);
+        mAnchorsReady = false;
         com.android.systemui.statusbar.phone.XTCPanelView.setCollapseLocked(false);
         for (GlassTileView view : mTiles) {
             if (view != null) {
@@ -572,8 +638,8 @@ public class QSPanel extends LinearLayout {
         if (mSaveButton != null) {
             mSaveButton.setVisibility(android.view.View.GONE);
         }
-        if (mExtraRow != null) {
-            mExtraRow.setVisibility(android.view.View.GONE);
+        if (mSettingsButton != null) {
+            mSettingsButton.setVisibility(View.GONE);
         }
         if (mBrightnessBar != null) {
             mBrightnessBar.setEnabled(true);
@@ -584,6 +650,7 @@ public class QSPanel extends LinearLayout {
             mVolumeBar.setAlpha(1f);
         }
         saveSlotOrder();
+        PanelAppearance.get(getContext()).saveMusicPosition(mMusicPosition);
         refreshTileViews();
         if (mToggles != null) {
             mToggles.refreshAll();
@@ -591,43 +658,303 @@ public class QSPanel extends LinearLayout {
         android.util.Log.i("QSPanel", "edit mode off, order saved");
     }
 
-    private android.widget.TextView makeBarButton(android.content.Context ctx,
-            String text, int color) {
-        android.widget.TextView button = new android.widget.TextView(ctx);
-        button.setText(text);
-        button.setTextColor(0xFFFFFFFF);
-        button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f);
-        button.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        button.setGravity(android.view.Gravity.CENTER);
-        android.graphics.drawable.GradientDrawable bg =
-                new android.graphics.drawable.GradientDrawable();
-        bg.setColor(color);
-        bg.setCornerRadius(Math.round(14 * getResources().getDisplayMetrics().density));
-        button.setBackground(bg);
-        return button;
+    private static final class GlassBarButton extends android.widget.TextView
+            implements LiquidGlass.Host {
+        private final LiquidGlass.Surface mGlass = new LiquidGlass.Surface(this, LiquidGlass.Kind.PILL);
+        private float mTapX, mTapY;
+        private boolean mTouchDown;
+
+        GlassBarButton(Context context, String text, float size) {
+            super(context);
+            setText(text);
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, size);
+            setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            setGravity(android.view.Gravity.CENTER);
+        }
+
+        @Override
+        public LiquidGlass.Surface getGlassSurface() {
+            return mGlass;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                mTapX = event.getX();
+                mTapY = event.getY();
+                mTouchDown = true;
+            } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                mTouchDown = false;
+            }
+            return super.onTouchEvent(event);
+        }
+
+        @Override
+        public boolean performClick() {
+            mGlass.pulse(mTouchDown ? mTapX : getWidth() / 2f,
+                    mTouchDown ? mTapY : getHeight() / 2f);
+            mTouchDown = false;
+            return super.performClick();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            mGlass.setBounds(1f, 1f, w - 1f, h - 1f, Math.max(0, h * 0.5f - 1f));
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas canvas) {
+            mGlass.draw(canvas, false);
+            if (isPressed()) {
+                mGlass.drawPressed(canvas);
+            }
+            super.onDraw(canvas);
+        }
     }
 
-    private void setButtonColor(android.widget.TextView button, int color) {
-        if (button == null) {
+    private void applyPanelSettings() {
+        PanelAppearance appearance = PanelAppearance.get(getContext());
+        PillBackground.setDarkMode(appearance.lightText());
+        int text = LiquidGlass.foreground(false);
+        mSaveButton.setTextColor(text);
+        mSettingsButton.setTextColor(text);
+        refreshAllViews();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        boolean handled = super.dispatchTouchEvent(event);
+        int action = event.getActionMasked();
+        if (mEditMode && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
+            // Don't insert a row under the active tile gesture that entered edit mode.
+            mMusicCard.setEditing(true);
+            mAppShortcuts.setEditing(true);
+            mAnchorsReady = false;
+        }
+        return handled;
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent event) {
+        return (event.getActionMasked() == MotionEvent.ACTION_DOWN && hitsMusicCard(event))
+                || super.onInterceptTouchEvent(event);
+    }
+
+    private boolean hitsMusicCard(MotionEvent event) {
+        return mEditMode && mSettingsView == null && mAppPicker == null && mMusicCard.isShown()
+                && event.getX() >= mMusicCard.getLeft() && event.getX() < mMusicCard.getRight()
+                && event.getY() >= mMusicCard.getTop() && event.getY() < mMusicCard.getBottom();
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN && hitsMusicCard(event)) {
+            mMusicDragPointer = event.getPointerId(0);
+            mMusicDragDownX = event.getRawX();
+            mMusicDragDownY = mMusicDragY = event.getRawY();
+            postDelayed(mMusicLongPress, ViewConfiguration.getLongPressTimeout());
+            return true;
+        }
+        if (mMusicDragPointer == -1) {
+            return super.onTouchEvent(event);
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            mMusicDragY = event.getRawY();
+            if (mMusicDragging) {
+                moveMusicCard();
+                removeCallbacks(mMusicEdgeScroll);
+                postOnAnimation(mMusicEdgeScroll);
+            } else {
+                int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                if (Math.abs(event.getRawX() - mMusicDragDownX) > slop
+                        || Math.abs(mMusicDragY - mMusicDragDownY) > slop) {
+                    removeCallbacks(mMusicLongPress);
+                }
+            }
+        } else if (action == MotionEvent.ACTION_UP) {
+            if (mMusicDragging) {
+                mMusicDragY = event.getRawY();
+                moveMusicCard();
+            }
+            finishMusicDrag(true);
+        } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) {
+            finishMusicDrag(false);
+        }
+        return true;
+    }
+
+    private void beginMusicDrag() {
+        if (mMusicDragPointer == -1 || !mEditMode || !mMusicCard.isShown()
+                || mSettingsView != null || mAppPicker != null || getParent() == null) {
             return;
         }
-        android.graphics.drawable.GradientDrawable bg =
-                new android.graphics.drawable.GradientDrawable();
-        bg.setColor(color);
-        bg.setCornerRadius(Math.round(14 * getResources().getDisplayMetrics().density));
-        button.setBackground(bg);
+        mMusicDragging = true;
+        mMusicDragDownY = mMusicDragY;
+        mMusicDropBetween = getPaddingTop() + mQuickRow.getHeight() + musicGap();
+        mMusicDropAboveShortcuts = mMusicDropBetween + heightWithTopMargin(mTileRowTop)
+                + heightWithTopMargin(mTileRowBottom);
+        mMusicDropBottom = mMusicDropAboveShortcuts + heightWithTopMargin(mAppShortcuts);
+        mMusicDragScroll = findScrollContainer(this);
+        if (mMusicDragScroll != null) {
+            mMusicDragScrollY = mMusicDragScroll.getScrollY();
+            int[] location = new int[2];
+            mMusicDragScroll.getLocationOnScreen(location);
+            mMusicDragViewportTop = location[1];
+        }
+        getParent().requestDisallowInterceptTouchEvent(true);
+        mMusicCard.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        mMusicCard.setTranslationZ(8f * getResources().getDisplayMetrics().density);
+        stopShakeAll();
     }
 
-    /** Grey board <-> white board, without touching the layout. */
-    private void toggleDarkMode() {
-        mDarkMode = !mDarkMode;
-        PillBackground.setDarkMode(mDarkMode);
-        getContext().getSharedPreferences("panel_theme", Context.MODE_PRIVATE)
-                .edit().putBoolean("dark", mDarkMode).apply();
-        setButtonColor(mDarkButton, mDarkMode ? 0xFFE0E0E0 : 0xFF444444);
-        mDarkButton.setTextColor(mDarkMode ? 0xFF222222 : 0xFFFFFFFF);
-        refreshAllViews();
-        android.util.Log.i("QSPanel", "dark mode " + mDarkMode);
+    private static int heightWithTopMargin(View row) {
+        return row.getVisibility() == GONE ? 0
+                : row.getHeight() + ((LinearLayout.LayoutParams) row.getLayoutParams()).topMargin;
+    }
+
+    private void moveMusicCard() {
+        float delta = mMusicDragY - mMusicDragDownY;
+        if (mMusicDragScroll != null) {
+            delta += mMusicDragScroll.getScrollY() - mMusicDragScrollY;
+        }
+        int top = mMusicCard.getTop();
+        mMusicCard.setTranslationY(Math.max(getPaddingTop() - top,
+                Math.min(mMusicDropBottom - top, delta)));
+    }
+
+    private void scrollWhileDraggingMusic() {
+        QsOutCanScrollView scroll = mMusicDragScroll;
+        if (!mMusicDragging || scroll == null) {
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        float edge = Math.min(32f * density, scroll.getHeight() / 4f);
+        float y = mMusicDragY - mMusicDragViewportTop;
+        float distance = y < edge ? y - edge : Math.max(0, y - (scroll.getHeight() - edge));
+        if (edge <= 0f || distance == 0f || !scroll.canScrollVertically(distance < 0 ? -1 : 1)) {
+            return;
+        }
+        int step = Math.max(1, Math.round(8f * density * Math.min(1f, Math.abs(distance) / edge)));
+        scroll.scrollBy(0, distance < 0 ? -step : step);
+        moveMusicCard();
+        postOnAnimation(mMusicEdgeScroll);
+    }
+
+    private void finishMusicDrag(boolean drop) {
+        removeCallbacks(mMusicLongPress);
+        if (mMusicDragPointer == -1) {
+            return;
+        }
+        removeCallbacks(mMusicEdgeScroll);
+        float top = mMusicCard.getY();
+        mMusicCard.setTranslationY(0f);
+        mMusicCard.setTranslationZ(0f);
+        mMusicDragPointer = -1;
+        mMusicDragScroll = null;
+        if (mMusicDragging && getParent() != null) {
+            getParent().requestDisallowInterceptTouchEvent(false);
+        }
+        if (mMusicDragging) {
+            mMusicDragging = false;
+            if (drop) {
+                if (top < (getPaddingTop() + mMusicDropBetween) * 0.5f) {
+                    mMusicPosition = PanelAppearance.TOP;
+                } else if (top < (mMusicDropBetween + mMusicDropAboveShortcuts) * 0.5f) {
+                    mMusicPosition = PanelAppearance.BETWEEN;
+                } else if (top < (mMusicDropAboveShortcuts + mMusicDropBottom) * 0.5f) {
+                    mMusicPosition = PanelAppearance.ABOVE_SHORTCUTS;
+                } else {
+                    mMusicPosition = PanelAppearance.BOTTOM;
+                }
+                placeMusicCard(mMusicPosition);
+            }
+            if (mEditMode) {
+                startShakeAll(null);
+            }
+        }
+    }
+
+    private int musicGap() {
+        return Math.round(GAP_DP * getResources().getDisplayMetrics().density);
+    }
+
+    private void placeMusicCard(int position) {
+        int index;
+        switch (position) {
+            case PanelAppearance.BETWEEN: index = 1; break;
+            case PanelAppearance.ABOVE_SHORTCUTS: index = 3; break;
+            case PanelAppearance.BOTTOM: index = 4; break;
+            default: index = 0;
+        }
+        int gap = musicGap();
+        LinearLayout.LayoutParams quick = (LinearLayout.LayoutParams) mQuickRow.getLayoutParams();
+        quick.topMargin = index == 0 ? gap : 0;
+        if (indexOfChild(mMusicCard) != index) {
+            LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) mMusicCard.getLayoutParams();
+            removeView(mMusicCard);
+            params.topMargin = index == 0 ? 0 : gap;
+            addView(mMusicCard, index, params);
+            mAnchorsReady = false;
+            publishBottomRowBounds();
+        }
+    }
+
+    private void openPanelSettings() {
+        XTCPanelView panel = XTCPanelView.getActive();
+        if (panel == null || (mPanelMode == PanelAppearance.MODE_GLASS && !mEditMode) || !mExpanded
+                || mSettingsView != null || mAppPicker != null) {
+            return;
+        }
+        stopShakeAll();
+        mSettingsView = new PanelSettingsView(getContext(), this::closePanelSettings,
+                this::pickCustomBackground, this::clearCustomBackground);
+        panel.showSettings(mSettingsView);
+    }
+
+    private void openAppPicker() {
+        XTCPanelView panel = XTCPanelView.getActive();
+        if (panel == null || !mEditMode || mSettingsView != null || mAppPicker != null) {
+            return;
+        }
+        stopShakeAll();
+        mAppPicker = mAppShortcuts.createPicker(this::closePanelSettings);
+        panel.showSettings(mAppPicker);
+        mAppPicker.loadApps();
+    }
+
+    public void onPanelSettingsBack() {
+        if (mSettingsView == null || !mSettingsView.goBack()) {
+            closePanelSettings();
+        }
+    }
+
+    public void closePanelSettings() {
+        View overlay = mAppPicker != null ? mAppPicker : mSettingsView;
+        if (overlay == null) {
+            return;
+        }
+        if (mSettingsView != null) {
+            mSettingsView.save();
+            if (mPanelMode == PanelAppearance.MODE_GLASS) applyPanelSettings();
+        }
+        boolean modeChanged = mPanelMode != PanelAppearance.get(getContext()).panelMode();
+        ViewGroup parent = (ViewGroup) overlay.getParent();
+        mSettingsView = null;
+        mAppPicker = null;
+        if (parent instanceof XTCPanelView) {
+            XTCPanelView panel = (XTCPanelView) parent;
+            panel.showSettings(null);
+            if (modeChanged && mExpanded && isAttachedToWindow()) {
+                if (mEditMode) exitEditMode();
+                panel.collapse();
+                return;
+            }
+        }
+        if (mEditMode && mExpanded && isAttachedToWindow()) {
+            startShakeAll(null);
+        }
     }
 
     private void refreshAllViews() {
@@ -1066,6 +1393,8 @@ public class QSPanel extends LinearLayout {
 
     /** Enlarges one brightness/volume bar over the whole panel, or restores it. */
     private void toggleMagnify(VerticalSeekBar source) {
+        android.util.Log.i("XtcMag", "toggleMagnify src="
+                + (source == mBrightnessBar ? "brightness" : "volume"));
         if (mMagnifiedBar != null || mMagnifyVolumeTrio != null) {
             restoreMagnify();
             return;
@@ -1075,36 +1404,35 @@ public class QSPanel extends LinearLayout {
         if (panelHost == null) {
             return;
         }
-        final android.view.ViewGroup target = panelHost;
+        final boolean brightness = (source == mBrightnessBar);
+        final android.widget.FrameLayout target = new MagnifierOverlay(!brightness);
         mMagnifyTarget = panelHost;
+        mMagnifyOverlay = target;
         // The scrim must go in BEFORE the bars: ViewGroup dispatch gives the
         // topmost child the touch, so a full-screen scrim added afterwards would
         // swallow every drag and close the magnifier on the first move.
         View scrim = new View(getContext());
-        scrim.setBackgroundColor(0x01000000);
-        scrim.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                restoreMagnify();
-            }
-        });
+        // Dimming backdrop: dark enough to hide the panel CONTENT around the
+        // enlarged bars, but translucent so the panel's blurred glass backdrop
+        // still shows through (an opaque scrim made the background vanish).
+        scrim.setBackgroundColor(0x4D000000);
+        scrim.setClickable(true);
+        scrim.setContentDescription("关闭调节");
+        scrim.setOnClickListener(v -> restoreMagnify());
         target.addView(scrim, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
-        mMagnifyScrim = scrim;
-        final boolean brightness = (source == mBrightnessBar);
         float density = getResources().getDisplayMetrics().density;
         if (brightness) {
             VerticalSeekBar bar = new VerticalSeekBar(getContext());
             bar.setIcon(VerticalSeekBar.ICON_BRIGHTNESS);
-            bar.setMax(mBrightnessBar.getMax());
-            bar.setProgress(mBrightnessBar.getProgress());
+            updateSlider(bar, mBrightnessController.getBrightness(), mBrightnessController.getMax());
             bar.setOnChangeListener(new VerticalSeekBar.OnChangeListener() {
                 @Override
                 public void onProgressChanged(VerticalSeekBar b, int progress,
                         boolean fromUser) {
                     if (fromUser) {
-                        mBrightnessController.setBrightness(progress);
+                        setManualBrightness(b, progress);
                     }
                 }
             });
@@ -1146,6 +1474,9 @@ public class QSPanel extends LinearLayout {
             android.widget.LinearLayout trio = new android.widget.LinearLayout(getContext());
             trio.setOrientation(android.widget.LinearLayout.HORIZONTAL);
             trio.setGravity(android.view.Gravity.CENTER);
+            // do not swallow taps: tapping the gaps between the three
+            // bars (or the bottom row area) must reach the scrim and exit
+            trio.setClickable(false);
             int[] streams = {android.media.AudioManager.STREAM_MUSIC,
                     android.media.AudioManager.STREAM_SYSTEM,
                     android.media.AudioManager.STREAM_ALARM};
@@ -1160,36 +1491,32 @@ public class QSPanel extends LinearLayout {
                 column.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
                 VerticalSeekBar b = new VerticalSeekBar(getContext());
                 b.setIcon(VerticalSeekBar.ICON_VOLUME);
-                try {
-                    b.setMax(am.getStreamMaxVolume(stream));
-                    b.setProgress(am.getStreamVolume(stream));
-                } catch (Throwable t) {
-                    b.setMax(15);
-                }
-                b.setOnChangeListener(new VerticalSeekBar.OnChangeListener() {
-                    @Override
-                    public void onProgressChanged(VerticalSeekBar sb, int progress,
-                            boolean fromUser) {
-                        if (!fromUser) {
-                            return;
-                        }
-                        try {
-                            am.setStreamVolume(stream, progress, 0);
-                        } catch (Throwable ignored) {
-                        }
+                b.setLabel(captions[i]);   // caption INSIDE the magnified pill
+                if (stream == android.media.AudioManager.STREAM_MUSIC) {
+                    mMagnifiedMediaBar = b;
+                    b.setOnChangeListener(mMediaVolumeChangeListener);
+                } else {
+                    try {
+                        b.setMax(am.getStreamMaxVolume(stream));
+                        b.setProgress(am.getStreamVolume(stream));
+                    } catch (Throwable t) {
+                        b.setMax(15);
                     }
-                });
+                    b.setOnChangeListener(new VerticalSeekBar.OnChangeListener() {
+                        @Override
+                        public void onProgressChanged(VerticalSeekBar sb, int progress,
+                                boolean fromUser) {
+                            if (!fromUser) {
+                                return;
+                            }
+                            try {
+                                am.setStreamVolume(stream, progress, 0);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
                 column.addView(b, new android.widget.LinearLayout.LayoutParams(barW, 0, 1f));
-                android.widget.TextView caption = new android.widget.TextView(getContext());
-                caption.setText(captions[i]);
-                caption.setTextColor(0xFFFFFFFF);
-                caption.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
-                        Math.round(11 * density));
-                caption.setGravity(android.view.Gravity.CENTER);
-                caption.setIncludeFontPadding(false);
-                caption.setShadowLayer(3f, 0f, 1f, 0xCC000000);
-                column.addView(caption, new android.widget.LinearLayout.LayoutParams(
-                        barW, captionH));
                 android.widget.LinearLayout.LayoutParams clp =
                         new android.widget.LinearLayout.LayoutParams(
                                 barW, android.view.ViewGroup.LayoutParams.MATCH_PARENT);
@@ -1203,54 +1530,96 @@ public class QSPanel extends LinearLayout {
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                             android.view.Gravity.CENTER);
-            tlp.bottomMargin = captionH / 2;
             target.addView(trio, tlp);
             mMagnifyVolumeTrio = trio;
+            mVolumeController.refresh();
             mVolumeBar.setVisibility(android.view.View.INVISIBLE);
         }
-        // capture the current screen and use it as the blurred backdrop
-        android.view.ViewParent host = target;
-        while (host != null
-                && !(host instanceof com.android.systemui.statusbar.phone.XTCPanelView)) {
-            host = host.getParent();
-        }
-        if (host instanceof com.android.systemui.statusbar.phone.XTCPanelView) {
-            ((com.android.systemui.statusbar.phone.XTCPanelView) host).refreshGlassBackground();
-        }
+        panelHost.addView(target, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         for (int i = 0; i < getChildCount(); i++) {
             View child = getChildAt(i);
             if (child != null) {
-                child.setAlpha(0.22f);
+                child.setAlpha(0.18f);
             }
         }
-        setAlpha(0.35f);
+        // Do NOT fade this panel: it hosts the frosted-glass backdrop, and
+        // setAlpha() made the blurred background disappear entirely.
+        // the magnifier owns the whole screen: the status bar row would float
+        // above it and give the layout a torn look, and any accidental swipe on
+        // it would collapse the panel underneath - so it goes away entirely,
+        // and collapsing the panel is blocked until the magnifier is closed.
+        com.android.systemui.statusbar.phone.XTCPanelView.setCollapseLocked(true);
+        // let the scrim (and the enlarged bars above it) own every touch: the
+        // status-bar root view would otherwise intercept vertical drags and the
+        // "tap empty area to exit" / "drag the bars" gestures never arrived.
+        com.android.systemui.statusbar.phone.StatusBarWindowView.sGestureSuspended = true;
+        setStatusBarHidden(true);
         android.util.Log.i("QSPanel", "magnify on");
+    }
+
+    private final class MagnifierOverlay extends android.widget.FrameLayout {
+        private final boolean mLeftToClose;
+        private final int mSlop;
+        private float mX, mY;
+        private boolean mVertical, mClosing;
+
+        MagnifierOverlay(boolean leftToClose) {
+            super(QSPanel.this.getContext());
+            mLeftToClose = leftToClose;
+            mSlop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            if (!mLeftToClose) return false;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    mX = event.getX();
+                    mY = event.getY();
+                    mVertical = mClosing = false;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = event.getX() - mX, dy = event.getY() - mY;
+                    if (!mVertical && SliderGesture.left(dx, dy, mSlop)) {
+                        mClosing = true;
+                        return true;
+                    }
+                    mVertical |= SliderGesture.vertical(dx, dy, mSlop);
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    mVertical = true;
+                    break;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (!mClosing) return super.onTouchEvent(event);
+            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                post(QSPanel.this::restoreMagnify);
+            }
+            return true;
+        }
     }
 
     private void restoreMagnify() {
         if (mMagnifiedBar == null && mMagnifyVolumeTrio == null) {
             return;
         }
-        VerticalSeekBar bar = mMagnifiedBar;
         mMagnifiedBar = null;
-        if (mMagnifyScrim != null && mMagnifyTarget != null) {
-            mMagnifyTarget.removeView(mMagnifyScrim);
-            mMagnifyScrim = null;
+        if (mMagnifiedMediaBar != null) {
+            mMagnifiedMediaBar = null;
+            mVolumeController.refresh();
         }
         if (mMagnifyTarget != null) {
-            if (mMagnifyRightBall != null) {
-                mMagnifyTarget.removeView(mMagnifyRightBall);
-                mMagnifyRightBall = null;
-            }
-            if (mMagnifyVolumeTrio != null) {
-                mMagnifyTarget.removeView(mMagnifyVolumeTrio);
-                mMagnifyVolumeTrio = null;
-            }
-            if (bar != null) {
-                mMagnifyTarget.removeView(bar);
-            }
+            mMagnifyTarget.removeView(mMagnifyOverlay);
             mMagnifyTarget = null;
         }
+        mMagnifyOverlay = null;
+        mMagnifyRightBall = null;
+        mMagnifyVolumeTrio = null;
         if (mBrightnessBar != null) {
             mBrightnessBar.setVisibility(android.view.View.VISIBLE);
         }
@@ -1263,8 +1632,102 @@ public class QSPanel extends LinearLayout {
                 child.setAlpha(1f);
             }
         }
-        setAlpha(1f);
+        com.android.systemui.statusbar.phone.StatusBarWindowView.sGestureSuspended = false;
+        setStatusBarHidden(false);
+        com.android.systemui.statusbar.phone.XTCPanelView.setCollapseLocked(false);
         android.util.Log.i("QSPanel", "magnify off");
+    }
+
+
+    /**
+     * Slides the status bar row OFF-SCREEN while the magnifier is open (it is
+     * translated up by its own height and faded out, not just INVISIBLE, so it
+     * genuinely leaves the screen), and slides it back on close.
+     */
+    private void setStatusBarHidden(boolean hidden) {
+        android.view.ViewParent parent = getParent();
+        while (parent != null && parent instanceof android.view.View) {
+            android.view.View view = (android.view.View) parent;
+            if (view instanceof com.android.systemui.statusbar.phone.StatusBarWindowView) {
+                android.view.ViewGroup root = (android.view.ViewGroup) view;
+                android.view.View bar = null;
+                // walk the tree for the concrete status row first: the container id
+                // is often a wrap_content FrameLayout whose own height is 0 before
+                // the first layout pass, which made the slide a no-op.
+                bar = findStatusRow(root);
+                if (bar == null) {
+                    bar = root.findViewById(com.android.systemui.R.id.status_bar_container);
+                }
+                if (bar != null) {
+                    int h = bar.getHeight();
+                    if (h <= 0) {
+                        h = getResources().getDisplayMetrics().heightPixels / 20;   // ~5%
+                    }
+                    bar.animate().cancel();
+                    if (hidden) {
+                        bar.animate().translationY(-h).alpha(0f).setDuration(160L).start();
+                        android.util.Log.i("XtcMag", "hideBar h=" + h);
+                    } else {
+                        bar.animate().translationY(0f).alpha(1f).setDuration(160L).start();
+                        android.util.Log.i("XtcMag", "showBar h=" + h);
+                    }
+                } else {
+                    android.util.Log.w("XtcMag", "hideBar: row not found");
+                }
+                return;
+            }
+            parent = parent.getParent();
+        }
+        android.util.Log.w("XtcMag", "hideBar: StatusBarWindowView not found");
+    }
+
+    /** Depth-first search for the status row view inside the bar window. */
+    private android.view.View findStatusRow(android.view.ViewGroup group) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            android.view.View c = group.getChildAt(i);
+            if (c instanceof com.android.systemui.statusbar.phone.PhoneStatusBarView) {
+                return c;
+            }
+            if (c instanceof com.android.systemui.statusbar.phone.StatusBarWindowView) {
+                continue;
+            }
+            if (c instanceof android.view.ViewGroup) {
+                android.view.View found = findStatusRow((android.view.ViewGroup) c);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+
+    /**
+     * Publishes the screen-space rect of the bottom tile row so the status-bar
+     * window stops stealing its touches for the collapse gesture (the tiles
+     * sit inside what used to be the "collapse zone", so they were untappable).
+     */
+    private void publishBottomRowBounds() {
+        if (mTileRowBottom == null) {
+            return;
+        }
+        mTileRowBottom.post(new Runnable() {
+            @Override
+            public void run() {
+                if (mTileRowBottom == null) {
+                    return;
+                }
+                int[] loc = new int[2];
+                mTileRowBottom.getLocationOnScreen(loc);
+                int pad = Math.round(6 * getResources().getDisplayMetrics().density);
+                com.android.systemui.statusbar.phone.StatusBarWindowView.sBottomRowBounds.set(
+                        loc[0] - pad, loc[1] - pad,
+                        loc[0] + mTileRowBottom.getWidth() + pad,
+                        loc[1] + mTileRowBottom.getHeight() + pad);
+                android.util.Log.i("QSPanel", "bottomRowBounds="
+                        + com.android.systemui.statusbar.phone.StatusBarWindowView.sBottomRowBounds);
+            }
+        });
     }
 
     /** The panel host (XTCPanelView FrameLayout) that overlays the whole screen. */
@@ -1283,15 +1746,20 @@ public class QSPanel extends LinearLayout {
     private void pickCustomBackground() {
         try {
             // the pull-down overlay would cover the picker - collapse first
+            closePanelSettings();
+            if (mEditMode) exitEditMode();
             collapsePanel();
             android.content.Intent intent = new android.content.Intent(getContext(),
                     com.android.systemui.media.MediaProjectionPermissionActivity.class);
-            intent.putExtra("pick_panel_bg", true);
+            intent.putExtra(com.android.systemui.media.MediaProjectionPermissionActivity
+                    .EXTRA_PICK_PANEL_BG, true);
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
             getContext().startActivity(intent);
             android.util.Log.i("QSPanel", "background picker started");
         } catch (Throwable t) {
             android.util.Log.w("QSPanel", "cannot start background picker: " + t);
+            android.widget.Toast.makeText(getContext(), "无法打开图片选择器",
+                    android.widget.Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1307,10 +1775,19 @@ public class QSPanel extends LinearLayout {
             if (panel != null) {
                 panel.setCustomBackground(null);
             }
-            setButtonColor(mBgButton, 0xFF9E9E9E);
             android.util.Log.i("QSPanel", "custom background cleared");
         } catch (Throwable t) {
             android.util.Log.w("QSPanel", "cannot clear background: " + t);
+        }
+    }
+
+    private void setManualBrightness(VerticalSeekBar bar, int progress) {
+        int before = mObservedBrightness;
+        mBrightnessController.setBrightness(progress);
+        if (mExpanded && bar.isDraggingLevel()
+                && PanelAppearance.get(getContext()).glass) {
+            mBrightnessMotion.raised(XTCPanelView.getActive(), mMagnifyOverlay, before,
+                    mObservedBrightness, mBrightnessController.getMax());
         }
     }
 
@@ -1318,13 +1795,40 @@ public class QSPanel extends LinearLayout {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         setup();
+        if (mPanelMode != PanelAppearance.MODE_GLASS) {
+            if (mStock != null) mStock.setActive(mExpanded);
+            if (mCard != null) mCard.setActive(mExpanded);
+            return;
+        }
+        mBrightnessMotion.listen(mExpanded);
         applyLoadedOrder();
+        if (mToggles != null) mToggles.restoreSavedState();
+        setControlObserversActive(mExpanded);
+        if (mNowPlaying != null) {
+            mNowPlaying.attach();
+            if (mExpanded) mNowPlaying.resume();
+        }
+    }
+
+    private void setControlObserversActive(boolean active) {
+        if (active == mControlObserversActive) return;
+        mControlObserversActive = active;
+        if (!active) {
+            if (mBrightnessController != null) mBrightnessController.unregister();
+            if (mVolumeController != null) mVolumeController.unregister();
+            if (mToggles != null) {
+                mToggles.setListener(null);
+                mToggles.setMonitoring(false);
+            }
+            return;
+        }
         if (mBrightnessController != null) {
             mBrightnessController.register(new BrightnessController.OnBrightnessChangedListener() {
                 @Override
                 public void onBrightnessChanged(int value, int max) {
-                    mBrightnessBar.setMax(max);
-                    mBrightnessBar.setProgress(value);
+                    mObservedBrightness = value;
+                    updateSlider(mBrightnessBar, value, max);
+                    if (mMagnifiedBar != null) updateSlider(mMagnifiedBar, value, max);
                 }
             });
         }
@@ -1332,8 +1836,7 @@ public class QSPanel extends LinearLayout {
             mVolumeController.register(new VolumeController.OnVolumeChangedListener() {
                 @Override
                 public void onVolumeChanged(int value, int max) {
-                    mVolumeBar.setMax(max);
-                    mVolumeBar.setProgress(value);
+                    updateMediaVolumeBars(value, max);
                 }
             });
         }
@@ -1348,22 +1851,20 @@ public class QSPanel extends LinearLayout {
                     }
                 }
             });
-            mToggles.register();
-        }
-        if (mNowPlaying != null) {
-            mNowPlaying.attach();
-            mNowPlaying.replayLast();
+            mToggles.setMonitoring(true);
         }
     }
 
     @Override
     protected void onDetachedFromWindow() {
-        if (mBrightnessController != null) {
-            mBrightnessController.unregister();
+        if (mStock != null) mStock.setActive(false);
+        if (mCard != null) mCard.setActive(false);
+        if (mBrightnessMotion != null) mBrightnessMotion.listen(false);
+        closePanelSettings();
+        if (mEditMode) {
+            exitEditMode();
         }
-        if (mVolumeController != null) {
-            mVolumeController.unregister();
-        }
+        setControlObserversActive(false);
         if (mToggles != null) {
             mToggles.unregister();
         }

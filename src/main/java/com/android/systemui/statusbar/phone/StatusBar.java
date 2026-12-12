@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.PixelFormat;
+import android.os.Binder;
+import android.os.Build;
 import android.os.BatteryManager;
 import android.text.format.DateFormat;
 import android.view.Gravity;
@@ -40,7 +42,7 @@ import java.util.Date;
  * reimplemented in later waves on top of this window.
  */
 public class StatusBar extends SystemUI
-        implements StatusBarWindowView.PanelGestureListener, XTCPanelView.PanelStateListener {
+        implements XTCPanelView.PanelStateListener {
 
     private static final String TAG = "StatusBar";
 
@@ -48,6 +50,7 @@ public class StatusBar extends SystemUI
     private StatusBarWindowView mRoot;
     private PhoneStatusBarView mBarView;
     private XTCPanelView mPanelView;
+    private StatusBarServiceBridge mStatusBarService;
     private WindowManager.LayoutParams mWindowLayoutParams;
     private int mBarHeight;
 
@@ -74,13 +77,19 @@ public class StatusBar extends SystemUI
         mWindowManager = (WindowManager) mContext.getSystemService(Context.WINDOW_SERVICE);
         mBarHeight = mContext.getResources().getDimensionPixelSize(R.dimen.status_bar_height);
         inflateStatusBarWindow();
+        mStatusBarService = new StatusBarServiceBridge(mPanelView);
+        mStatusBarService.register();
         addStatusBarWindow();
         registerStatusReceiver();
         updateClock();
         // bind the external keyguard service (com.xtc.i3launcher) lazily, as the
         // original StatusBar did after registering the status bar service
+        DndBannerController dndBanners = new DndBannerController(mContext);
+        dndBanners.start();
         try {
-            KeyguardController.get(mContext).ensureConnected();
+            KeyguardController keyguard = KeyguardController.get(mContext);
+            keyguard.setLauncherConnectedCallback(dndBanners::onLauncherConnected);
+            keyguard.ensureConnected();
         } catch (Throwable ignored) {
         }
     }
@@ -95,10 +104,9 @@ public class StatusBar extends SystemUI
         container.addView(mBarView,
                 new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, mBarHeight));
         mPanelView = mRoot.findViewById(R.id.notification_panel);
-        mPanelView.setBarHeight(mBarHeight);
         mPanelView.setPanelStateListener(this);
         mPanelView.setupContent();
-        mRoot.setPanelGestureListener(this);
+        mRoot.setPanelForTouch(mPanelView);
         // launcher integration: collapse request from StatusBarProxyProvider
         PanelStateHolder.setCollapseCallback(new Runnable() {
             @Override
@@ -111,30 +119,40 @@ public class StatusBar extends SystemUI
     }
 
     private void addStatusBarWindow() {
-        mWindowLayoutParams = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                mBarHeight,
-                // TYPE_STATUS_BAR (2000) is policy-managed by PhoneWindowManager:
-                // without registering an IStatusBar with StatusBarManagerService
-                // the window stays policy-hidden (mPolicyVisibility=false), so it
-                // is never composed and receives no touch events.
-                // TYPE_SYSTEM_OVERLAY (2006) gets FLAG_NOT_TOUCHABLE forced by the
-                // window manager, so it cannot receive gestures either.
-                // TYPE_APPLICATION_OVERLAY (2038) is the overlay type meant for
-                // touchable system overlays: it sits above the launcher windows
-                // and takes input for a platform-signed uid 1000.
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                        | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
-                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
-                PixelFormat.TRANSLUCENT);
+        if (Build.VERSION.SDK_INT >= 30) {
+            // StatusBarServiceEx.getWindowLayout: policy must know this window
+            // for the launcher's showStatusBar() and top-edge gestures to work.
+            mWindowLayoutParams = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT, mBarHeight,
+                    WindowManager.LayoutParams.TYPE_STATUS_BAR,
+                    -2139095032, PixelFormat.TRANSLUCENT);
+            mWindowLayoutParams.token = new Binder();
+            mWindowLayoutParams.layoutInDisplayCutoutMode = 3;
+            try {
+                java.lang.reflect.Field field =
+                        WindowManager.LayoutParams.class.getField("privateFlags");
+                field.setInt(mWindowLayoutParams,
+                        field.getInt(mWindowLayoutParams) | 16777216);
+                WindowManager.LayoutParams.class.getMethod("setFitInsetsTypes", int.class)
+                        .invoke(mWindowLayoutParams, 0);
+            } catch (ReflectiveOperationException error) {
+                android.util.Log.w(TAG, "ROM status bar layout flags unavailable", error);
+            }
+        } else {
+            // The W4 policy observes top-edge drags without taking the app's DOWN.
+            mWindowLayoutParams = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT, mBarHeight,
+                    WindowManager.LayoutParams.TYPE_STATUS_BAR,
+                    -2138832824, PixelFormat.TRANSLUCENT);
+            mWindowLayoutParams.token = new Binder();
+            mWindowLayoutParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+        }
         mWindowLayoutParams.gravity = Gravity.TOP;
-        mWindowLayoutParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
         mWindowLayoutParams.setTitle("StatusBar");
         mWindowLayoutParams.packageName = mContext.getPackageName();
+        android.util.Log.i("XtcGest", "STATUSBAR window " + mWindowLayoutParams.width
+                + "x" + mWindowLayoutParams.height + " flags=0x"
+                + Integer.toHexString(mWindowLayoutParams.flags));
         mWindowManager.addView(mRoot, mWindowLayoutParams);
     }
 
@@ -147,8 +165,14 @@ public class StatusBar extends SystemUI
         if (mWindowLayoutParams.height == height) {
             return;
         }
+        int previous = mWindowLayoutParams.height;
         mWindowLayoutParams.height = height;
-        mWindowManager.updateViewLayout(mRoot, mWindowLayoutParams);
+        try {
+            mWindowManager.updateViewLayout(mRoot, mWindowLayoutParams);
+        } catch (RuntimeException error) {
+            mWindowLayoutParams.height = previous;
+            throw error;
+        }
     }
 
     // ------------------------------------------------------------- panel state
@@ -156,12 +180,11 @@ public class StatusBar extends SystemUI
     @Override
     public void onPanelExpandedChanged(boolean expanded) {
         updateWindowHeight(expanded);
-        if (mRoot != null) {
-            mRoot.setPanelExpanded(expanded);
-        }
         PanelStateHolder.setPanelState(expanded, expanded);
         if (expanded) {
             updateHeaderConnectivity();
+        } else if (mStatusBarService != null) {
+            mStatusBarService.onPanelCollapsed();
         }
         mRoot.setSystemUiVisibility(expanded
                 ? (mRoot.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR)
@@ -186,7 +209,6 @@ public class StatusBar extends SystemUI
         mPanelView.updateHeaderConnectivity(wifi && !airplane, airplane);
     }
 
-    @Override
     public boolean onPullDown() {
         if (mPanelView != null && !mPanelView.isExpanded()) {
             mPanelView.expand();
@@ -195,7 +217,6 @@ public class StatusBar extends SystemUI
         return false;
     }
 
-    @Override
     public boolean onPullUp() {
         if (mPanelView != null && mPanelView.isExpanded()) {
             mPanelView.collapse();

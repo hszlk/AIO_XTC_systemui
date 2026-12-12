@@ -9,9 +9,8 @@ package com.android.systemui.qs;
  * the UI lives in com.android.systemui.qs; a tiny static bridge keeps the two
  * decoupled and avoids exporting anything.
  *
- * The latest media notification is cached so a controller that attaches after
- * the notification was posted (panel created later / service reconnect) still
- * gets the current media state immediately.
+ * Keep the notification key, not the RemoteViews and artwork. Ask the
+ * connected listener for current content when the panel opens again.
  */
 public final class NowPlayingBridge {
 
@@ -22,7 +21,8 @@ public final class NowPlayingBridge {
     }
 
     private static Listener sListener;
-    private static Object sLastNotification;
+    private static android.service.notification.NotificationListenerService sService;
+    private static boolean sDiscover;
     private static String sLastKey;
 
     private NowPlayingBridge() {
@@ -30,14 +30,25 @@ public final class NowPlayingBridge {
 
     public static void setListener(Listener listener) {
         sListener = listener;
-        if (listener != null && sLastNotification != null) {
-            listener.onMediaNotification(sLastNotification, sLastKey);
-        }
+    }
+
+    public static void connected(android.service.notification.NotificationListenerService service) {
+        sService = service;
+        sDiscover = true;
+        replay();
+    }
+
+    public static void disconnected(android.service.notification.NotificationListenerService service) {
+        if (sService != service) return;
+        sService = null;
+        String key = sLastKey;
+        sLastKey = null;
+        if (sListener != null && key != null) sListener.onMediaNotificationRemoved(key);
     }
 
     public static void onNotificationPosted(Object notification, String key) {
-        sLastNotification = notification;
         sLastKey = key;
+        sDiscover = false;
         Listener l = sListener;
         if (l != null) {
             l.onMediaNotification(notification, key);
@@ -46,7 +57,6 @@ public final class NowPlayingBridge {
 
     public static void onNotificationRemoved(String key) {
         if (key != null && key.equals(sLastKey)) {
-            sLastNotification = null;
             sLastKey = null;
         }
         Listener l = sListener;
@@ -55,11 +65,25 @@ public final class NowPlayingBridge {
         }
     }
 
-    /** Re-delivers the cached media notification to the current listener. */
     public static void replay() {
         Listener l = sListener;
-        if (l != null && sLastNotification != null) {
-            l.onMediaNotification(sLastNotification, sLastKey);
+        if (l == null || sService == null || (sLastKey == null && !sDiscover)) return;
+        try {
+            android.service.notification.StatusBarNotification[] active = sLastKey == null
+                    ? sService.getActiveNotifications()
+                    : sService.getActiveNotifications(new String[]{sLastKey});
+            if (active == null) return;
+            sDiscover = false;
+            android.service.notification.StatusBarNotification best = null;
+            for (android.service.notification.StatusBarNotification item : active) {
+                android.os.Bundle ex = item.getNotification().extras;
+                if (ex != null && (ex.containsKey("android.mediaSession") || ex.containsKey("SONG_NAME"))
+                        && (best == null || item.getPostTime() >= best.getPostTime())) best = item;
+            }
+            if (best != null) onNotificationPosted(best.getNotification(), best.getKey());
+            else if (sLastKey != null) onNotificationRemoved(sLastKey);
+        } catch (SecurityException | IllegalStateException ignored) {
+            // The service can disconnect between the lifecycle callback and the query.
         }
     }
 }

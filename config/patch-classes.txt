@@ -1,0 +1,26 @@
+# One fully qualified top-level Java class per line (slash-separated).
+com/android/systemui/qs/PanelAppearance
+com/android/systemui/qs/PanelSettingsView
+com/android/systemui/qs/LiquidGlass
+com/android/systemui/qs/AppShortcutsView
+com/android/systemui/qs/QSPanel
+com/android/systemui/qs/GlassTileView
+com/android/systemui/qs/VerticalSeekBar
+com/android/systemui/qs/WaterFill
+com/android/systemui/qs/WaterMotion
+com/android/systemui/qs/WaterWaves
+com/android/systemui/qs/QsToggles
+com/android/systemui/qs/StockQuickSettings
+com/android/systemui/qs/CardQuickSettings
+com/android/systemui/screenrecord/RecordingService
+com/android/systemui/media/MediaProjectionPermissionActivity
+com/android/systemui/qs/NowPlayingController
+com/android/systemui/qs/MusicCardView
+com/android/systemui/statusbar/phone/XTCPanelView
+com/android/systemui/statusbar/phone/GlassBackgroundView
+com/android/systemui/statusbar/phone/ScreenBlur
+com/android/systemui/SystemUIApplication
+com/android/systemui/flashlight/TorchFlipGuard
+com/android/systemui/flashlight/FlashlightTorchController
+com/xtc/statusbar/XtcStatusBarView
+com/xtc/statusbar/NetworkPlaneIcons

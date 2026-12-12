@@ -1,107 +1,137 @@
 package com.android.systemui.qs;
 
 import android.content.Context;
+import android.os.Build;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
+import android.view.ViewConfiguration;
+import android.view.ViewParent;
 import android.widget.ScrollView;
 
+import com.android.systemui.statusbar.phone.PanelGesturePolicy;
+
 /**
- * Scroll container of the quick-settings panel inside the pull-down
- * (layout_pull_down.xml: {@code ocsv_root}).
- *
- * The QS page is taller than the screen, so it scrolls; when the page is
- * scrolled all the way DOWN and the finger keeps pulling up, the pull-down
- * itself collapses (user's requested back gesture).
+ * DC_SYSUI OutCanScrollView with XTCPanelView's setCanSlideRightOut(false).
+ * Keep the vendor DOWN lock; device policies own the MOVE hand-off.
  */
 public class QsOutCanScrollView extends ScrollView {
-
     private boolean mScrollEnabled = true;
+    private final int mTouchSlop;
+    private final PanelGesturePolicy mGesturePolicy;
     private float mDownY;
-    private boolean mPullCollapse;
-    private boolean mFromBottomEdge;
-    private float mLastY;
-    private int mTouchSlop;
+    private float mInitialScrollY;
+    private boolean mStartedWithMoreContent;
+    private boolean mKeepShortcutGestureInPage;
 
     public QsOutCanScrollView(Context context) {
-        super(context);
-        init(context);
+        this(context, null);
     }
 
     public QsOutCanScrollView(Context context, AttributeSet attrs) {
-        super(context, attrs);
-        init(context);
+        this(context, attrs, 0);
     }
 
     public QsOutCanScrollView(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        init(context);
+        this(context, attrs, defStyleAttr, Build.VERSION.SDK_INT);
     }
 
-    private void init(Context context) {
-        mTouchSlop = android.view.ViewConfiguration.get(context).getScaledTouchSlop();
+    protected QsOutCanScrollView(Context context, AttributeSet attrs,
+            int defStyleAttr, int sdk) {
+        super(context, attrs, defStyleAttr);
+        mTouchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        mGesturePolicy = PanelGesturePolicy.forSdk(sdk);
     }
 
     public void setScrollEnabled(boolean enabled) {
         mScrollEnabled = enabled;
     }
 
-    @Override
-    public boolean onInterceptTouchEvent(MotionEvent ev) {
-        return mScrollEnabled && super.onInterceptTouchEvent(ev);
+    void keepShortcutGestureInPage() {
+        mKeepShortcutGestureInPage = true;
     }
 
     @Override
-    public boolean onTouchEvent(MotionEvent ev) {
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            mKeepShortcutGestureInPage = false;
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent event) {
         if (!mScrollEnabled) {
             return false;
         }
-        switch (ev.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                mDownY = ev.getY();
-                mLastY = mDownY;
-                mPullCollapse = false;
-                // only a gesture that STARTS at the very bottom edge can exit
-                mFromBottomEdge = mDownY > getHeight()
-                        - Math.round(28 * getResources().getDisplayMetrics().density);
-                break;
-            case MotionEvent.ACTION_MOVE: {
-                if (mFromBottomEdge
-                        && mDownY - ev.getY() > Math.round(40
-                        * getResources().getDisplayMetrics().density)) {
-                    if (com.android.systemui.statusbar.phone.XTCPanelView.isCollapseLocked()) {
-                        // edit mode: the page follows the finger instead of exiting
-                        float delta = ev.getY() - mLastY;
-                        scrollBy(0, -Math.round(delta));
-                    } else {
-                        mPullCollapse = true;
-                    }
-                } else if (ev.getY() > mDownY) {
-                    mPullCollapse = false;
-                }
-                mLastY = ev.getY();
-                break;
+        boolean intercepted = super.onInterceptTouchEvent(event);
+        if (event.getAction() == MotionEvent.ACTION_DOWN) {
+            mDownY = event.getY();
+            mInitialScrollY = getScrollY();
+            mStartedWithMoreContent = canScrollVertically(1);
+            if (android.util.Log.isLoggable("XtcTouch", android.util.Log.DEBUG)) {
+                android.util.Log.d("XtcTouch", "scroll down y=" + mDownY
+                        + " bottom=" + getBottom() + " height=" + getHeight()
+                        + " child=" + (getChildCount() == 0 ? 0 : getChildAt(0).getHeight())
+                        + " scrollY=" + getScrollY());
             }
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
-                mFromBottomEdge = false;
-                if (mPullCollapse) {
-                    mPullCollapse = false;
-                    com.android.systemui.statusbar.phone.XTCPanelView.collapseActive();
-                    return true;
+            ViewParent parent = getParent();
+            if (parent != null) {
+                parent.requestDisallowInterceptTouchEvent(true);
+            }
+        } else if (event.getAction() == MotionEvent.ACTION_MOVE) {
+            if (Math.abs(event.getY() - mDownY) < mTouchSlop) {
+                return false;
+            }
+            if (canHandOff() && mGesturePolicy.releaseScrollOnIntercept(
+                    event.getY() - mDownY, mTouchSlop, canScrollVertically(1))) {
+                ViewParent parent = getParent();
+                if (parent != null) {
+                    parent.requestDisallowInterceptTouchEvent(false);
                 }
-                mPullCollapse = false;
-                break;
-            default:
-                break;
+            }
         }
-        return super.onTouchEvent(ev);
+        return intercepted;
     }
 
-    private boolean isAtBottom() {
-        if (getChildCount() == 0) {
+    @Override
+    public void requestDisallowInterceptTouchEvent(boolean disallow) {
+        super.requestDisallowInterceptTouchEvent(disallow);
+        ViewParent parent = getParent();
+        if (parent != null) {
+            parent.requestDisallowInterceptTouchEvent(true);
+        }
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (!mScrollEnabled || event == null) {
             return false;
         }
-        int content = getChildAt(0).getBottom();
-        return getScrollY() + getHeight() >= content - 2;
+        boolean handled = super.onTouchEvent(event);
+        if (event.getAction() == MotionEvent.ACTION_MOVE) {
+            ViewParent parent = getParent();
+            if (parent != null) {
+                boolean release = canHandOff()
+                        && mGesturePolicy.releaseScrollOnMove(mDownY, getBottom(),
+                        getScrollY() == mInitialScrollY, canScrollVertically(1),
+                        event.getY() - mDownY, mTouchSlop);
+                parent.requestDisallowInterceptTouchEvent(!release);
+            }
+        }
+        return handled;
+    }
+
+    private boolean canHandOff() {
+        // A swipe that starts as a page scroll keeps ownership through the bottom edge.
+        return !mStartedWithMoreContent && !mKeepShortcutGestureInPage;
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (!canScrollVertically(1)
+                && event.getAxisValue(MotionEvent.AXIS_VSCROLL) < 0f) {
+            return false;
+        }
+        return super.onGenericMotionEvent(event);
     }
 }

@@ -5,11 +5,14 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Rect;
 import android.media.AudioManager;
 import android.provider.Settings;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
+import android.view.Display;
 import android.view.View;
+import android.view.ViewConfiguration;
 
 /**
  * Vertical brightness / volume pill for the pull-down.
@@ -21,7 +24,7 @@ import android.view.View;
  *   - the HQB glyph sits at the bottom of the pill (sun / music note);
  *     it switches to white while the blue fill covers it.
  */
-public class VerticalSeekBar extends View {
+public class VerticalSeekBar extends View implements LiquidGlass.Host {
 
     public interface OnChangeListener {
         void onProgressChanged(VerticalSeekBar bar, int progress, boolean fromUser);
@@ -34,9 +37,6 @@ public class VerticalSeekBar extends View {
 
     public static final int ICON_BRIGHTNESS = 0;
     public static final int ICON_VOLUME = 1;
-
-    /** HQB accent blue used for the fill. */
-    private static final int FILL_COLOR = 0xFF108CFF;
 
     private static final String[] SUN_PATHS = new String[]{
         "M18,14.48V18h-3.52L12,20.48L9.52,18H6v-3.52L3.52,12L6,9.52V6h3.52L12,3.52L14.48,6H18v3.52L20.48,12L18,14.48z",
@@ -80,23 +80,77 @@ public class VerticalSeekBar extends View {
 
     private static final Paint FILL_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
     private static final Paint ICON_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final long MAGNIFY_HOLD_MS = 700L;
+
+    private enum CompactTouch { IDLE, PENDING, DRAGGING, PASS_TO_PAGE }
 
     private final RectF mPillRect = new RectF();
+    private final LiquidGlass.Surface mGlass = new LiquidGlass.Surface(this, LiquidGlass.Kind.PILL);
+
+    @Override
+    public LiquidGlass.Surface getGlassSurface() {
+        return mGlass;
+    }
     private final RectF mClipRect = new RectF();
     private final Path mClipPath = new Path();
+    private final WaterFill mWaterFill = new WaterFill();
+    private WaterMotion mWaterMotion;
+    private final int[] mWaterScreenPosition = new int[2];
+    private int mWaterLastScreenY = Integer.MIN_VALUE;
+    private float mWaterTouchY;
+    private final Rect mWaterVisibleBounds = new Rect();
+    private boolean mWaterFramePending;
+    private final Runnable mWaterFrame = () -> {
+        mWaterFramePending = false;
+        updateWaterMotion();
+        if (waterVisible()) invalidate();
+    };
+
+    private boolean waterRequested() {
+        return (mIcon == ICON_BRIGHTNESS || mIcon == ICON_VOLUME)
+                && mProgress > 0 && mProgress < mMax && isAttachedToWindow() && isShown()
+                && getWindowVisibility() == VISIBLE && getLocalVisibleRect(mWaterVisibleBounds)
+                && PanelAppearance.get(getContext()).waterFill;
+    }
+
+    private boolean waterVisible() {
+        Display display = getDisplay();
+        return waterRequested()
+                && display != null && display.getState() == Display.STATE_ON;
+    }
+
+    private void stopWaterFrames() {
+        removeCallbacks(mWaterFrame);
+        mWaterFramePending = false;
+    }
+
+    private void scheduleWaterFrame() {
+        if (waterVisible() && !mWaterFramePending) {
+            mWaterFramePending = true;
+            postDelayed(mWaterFrame, 40L);
+        }
+    }
     private int mMax = 100;
     private int mProgress;
-    private boolean mDragging;
+    /** Caption drawn INSIDE the pill; null = draw nothing. */
+    private String mLabel;
+    private Paint mLabelPaint;
     private int mIcon = ICON_BRIGHTNESS;
     private float mIconSize;
     private OnChangeListener mListener;
     private OnMagnifyListener mMagnifyListener;
-    private Runnable mMagnifyRunnable;
-    private float mDownY;
-    private boolean mMagnifyFired;
-    private boolean mFastScrolling;
-    private long mDownTime;
-    private float mLastY;
+    private final Runnable mMagnifyRunnable = this::magnifyIfStill;
+    private final int mTouchSlop;
+    private CompactTouch mCompactTouch = CompactTouch.IDLE;
+    private float mDownRawX;
+    private float mDownRawY;
+    boolean isDraggingLevel() {
+        return mCompactTouch == CompactTouch.DRAGGING;
+    }
+    private float mDragStartRawY;
+    private int mDragStartProgress;
+    private boolean mRingerIconDown;
+    private boolean mAdjustLaneDown;
 
     public VerticalSeekBar(Context context) {
         this(context, null);
@@ -104,23 +158,35 @@ public class VerticalSeekBar extends View {
 
     public VerticalSeekBar(Context context, AttributeSet attrs) {
         super(context, attrs);
-        FILL_PAINT.setColor(FILL_COLOR);
+        mTouchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         ICON_PAINT.setStyle(Paint.Style.FILL);
         setClickable(true);
     }
 
-    /** Kept for API compatibility; the caption text is intentionally not drawn. */
+
+    /** Sets the caption drawn inside the pill (null/empty = none). */
     public void setLabel(String label) {
+        mLabel = label;
+        invalidate();
+    }
+
+    public String getLabel() {
+        return mLabel;
     }
 
     public void setIcon(int icon) {
         mIcon = icon;
+        updateWaterMotion();
         invalidate();
     }
 
     public void setMax(int max) {
-        mMax = Math.max(1, max);
-        invalidate();
+        int value = Math.max(1, max);
+        if (value != mMax) {
+            mMax = value;
+            updateWaterMotion();
+            invalidate();
+        }
     }
 
     public int getMax() {
@@ -131,6 +197,7 @@ public class VerticalSeekBar extends View {
         int clamped = Math.max(0, Math.min(mMax, progress));
         if (clamped != mProgress) {
             mProgress = clamped;
+            updateWaterMotion();
             invalidate();
         }
     }
@@ -153,8 +220,16 @@ public class VerticalSeekBar extends View {
         float margin = w * 0.06f;
         float radius = w * 0.5f - margin;
         mPillRect.set(w * 0.5f - radius, h * 0.03f, w * 0.5f + radius, h * 0.97f);
+        mGlass.setBounds(mPillRect, Math.min(radius, mPillRect.height() * 0.5f));
         // user request: the brightness / volume glyphs must be noticeably larger
         mIconSize = Math.min(w * 0.66f, h * 0.130f);
+        // The vessel clip depends only on size, not water level or scroll.
+        float inset = Math.max(2f, mPillRect.width() * 0.075f);
+        mClipRect.set(mPillRect.left + inset, mPillRect.top + inset,
+                mPillRect.right - inset, mPillRect.bottom - inset);
+        mClipPath.reset();
+        mClipPath.addRoundRect(mClipRect, mClipRect.width() * 0.5f,
+                mClipRect.width() * 0.5f, Path.Direction.CW);
     }
 
     @Override
@@ -163,31 +238,60 @@ public class VerticalSeekBar extends View {
         if (mPillRect.isEmpty()) {
             return;
         }
-        float radius = mPillRect.width() * 0.5f;
-        // frosted-glass board (not white) - same pill style as the cards
-        PillBackground.draw(canvas, mPillRect, radius);
-        // smooth flat-top blue fill rising from the bottom, clipped by the pill
+        mGlass.draw(canvas, false);
+        updateWaterMotion();
+        if (waterVisible()) {
+            getLocationOnScreen(mWaterScreenPosition);
+            if (mWaterLastScreenY != Integer.MIN_VALUE) {
+                float move = (mWaterScreenPosition[1] - mWaterLastScreenY)
+                        / Math.max(1f, mPillRect.height());
+                mWaterFill.onDrag(.5f, -move * .4f);
+            }
+            mWaterLastScreenY = mWaterScreenPosition[1];
+        }
+        // Preserve the blue level indicator and keep it away from the rim.
         float frac = (float) mProgress / mMax;
         float fillTop = mPillRect.bottom - mPillRect.height() * frac;
         if (fillTop < mPillRect.bottom - 1f) {
             int save = canvas.save();
             // inset so the blue never paints over the pill's bright rim
-            float inset = Math.max(2f, mPillRect.width() * 0.075f);
-            mClipRect.set(mPillRect.left + inset, mPillRect.top + inset,
-                    mPillRect.right - inset, mPillRect.bottom - inset);
-            mClipPath.reset();
-            mClipPath.addRoundRect(mClipRect, mClipRect.width() * 0.5f,
-                    mClipRect.width() * 0.5f, Path.Direction.CW);
             canvas.clipPath(mClipPath);
-            FILL_PAINT.setColor(FILL_COLOR);
-            canvas.drawRect(mClipRect.left, fillTop, mClipRect.right,
-                    mClipRect.bottom, FILL_PAINT);
+            if (PanelAppearance.get(getContext()).waterFill) {
+                if (mWaterFill.draw(canvas, mClipRect, mClipPath, frac, LiquidGlass.ACTIVE_COLOR)) {
+                    scheduleWaterFrame();
+                } else {
+                    stopWaterFrames();
+                }
+            } else {
+                stopWaterFrames();
+                mWaterFill.reset();
+                FILL_PAINT.setColor(LiquidGlass.ACTIVE_COLOR);
+                canvas.drawRect(mClipRect.left, fillTop, mClipRect.right,
+                        mClipRect.bottom, FILL_PAINT);
+            }
             canvas.restoreToCount(save);
+        } else {
+            stopWaterFrames();
+            mWaterFill.reset();
         }
         // HQB glyph at the bottom (sun / music note / ringer state), centred
         float cx = getWidth() * 0.5f;
         float iconCy = mPillRect.bottom - mPillRect.width() * 0.42f;
         float box = mIconSize;
+        // caption INSIDE the pill: centred, above the icon, flips to white when
+        // the blue fill rises past it
+        if (mLabel != null && !mLabel.isEmpty()) {
+            if (mLabelPaint == null) {
+                mLabelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                mLabelPaint.setTextAlign(Paint.Align.CENTER);
+                mLabelPaint.setFakeBoldText(true);
+            }
+            float labelCy = mPillRect.top + mPillRect.height() * 0.26f;
+            mLabelPaint.setTextSize(Math.max(11f, mPillRect.width() * 0.21f));
+            mLabelPaint.setColor(LiquidGlass.foreground(fillTop < labelCy - mLabelPaint.getTextSize()));
+            canvas.drawText(mLabel, getWidth() * 0.5f, labelCy, mLabelPaint);
+        }
+        ICON_PAINT.setColor(LiquidGlass.foreground(fillTop <= iconCy));
         if (mRingerIconEnabled) {
             drawRinger(canvas, cx, iconCy, box);
             return;
@@ -195,7 +299,6 @@ public class VerticalSeekBar extends View {
         Path[] paths = getIconPaths();
         if (paths != null && paths.length > 0) {
             float scale = box / 24f;
-            ICON_PAINT.setColor(0xFFFFFFFF);
             canvas.save();
             canvas.translate(cx - 12f * scale, iconCy - 12f * scale);
             canvas.scale(scale, scale);
@@ -210,7 +313,6 @@ public class VerticalSeekBar extends View {
     private void drawRinger(Canvas canvas, float cx, float cy, float box) {
         Path[][] all = ringerPaths();
         float scale = box / 24f * mRingerScale;
-        ICON_PAINT.setColor(0xFFFFFFFF);
         ICON_PAINT.setAlpha(Math.round(255f * mRingerAlpha));
         drawPaths(canvas, all[mRingerState], cx, cy, scale);
         if (mRingerState == RINGER_RING_VIBRATE) {
@@ -377,8 +479,57 @@ public class VerticalSeekBar extends View {
 
     @Override
     protected void onDetachedFromWindow() {
+        stopWaterFrames();
+        if (mWaterMotion != null) mWaterMotion.setVisible(false);
+        mWaterFill.reset();
+        mWaterLastScreenY = Integer.MIN_VALUE;
+        removeCallbacks(mMagnifyRunnable);
+        mCompactTouch = CompactTouch.IDLE;
         unregisterRingerReceiver();
         super.onDetachedFromWindow();
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        if (mWaterFill != null) {
+            if (!visible) {
+                stopWaterFrames();
+                mWaterFill.reset();
+                mWaterLastScreenY = Integer.MIN_VALUE;
+            }
+            updateWaterMotion();
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        updateWaterMotion();
+    }
+
+    private void updateWaterMotion() {
+        boolean visible = waterRequested();
+        if (visible && mWaterMotion == null) {
+            mWaterMotion = new WaterMotion(this, mWaterFill, this::scheduleWaterFrame);
+        }
+        if (mWaterMotion != null) mWaterMotion.setVisible(visible);
+        if (!waterVisible()) {
+            stopWaterFrames();
+            mWaterLastScreenY = Integer.MIN_VALUE;
+        }
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (mWaterFill == null) return;
+        if (visibility != VISIBLE) {
+            stopWaterFrames();
+            mWaterFill.reset();
+            mWaterLastScreenY = Integer.MIN_VALUE;
+        }
+        updateWaterMotion();
     }
 
     @Override
@@ -386,87 +537,145 @@ public class VerticalSeekBar extends View {
         if (!isEnabled()) {
             return false;
         }
+        if (mMagnifyListener != null) {
+            return onCompactTouch(event);
+        }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                // keep the QS page still while the finger drags this bar
-                if (getParent() != null) {
-                    getParent().requestDisallowInterceptTouchEvent(true);
-                }
-                mDownY = event.getY();
-                mLastY = mDownY;
-                mDownTime = android.os.SystemClock.uptimeMillis();
-                mFastScrolling = false;
-                mMagnifyFired = false;
-                mDragging = false;
-                if (mMagnifyListener != null) {
-                    mMagnifyRunnable = new Runnable() {
-                        @Override
-                        public void run() {
-                            mMagnifyFired = true;
-                            mMagnifyListener.onMagnifyRequested(VerticalSeekBar.this);
-                        }
-                    };
-                    postDelayed(mMagnifyRunnable, 520L);
-                }
-                // do NOT apply the value here: a long-press must magnify the
-                // bar WITHOUT first jumping the level to the touch point
+                mDownRawX = event.getRawX();
+                mDownRawY = event.getRawY();
+                mCompactTouch = CompactTouch.PENDING;
                 return true;
             case MotionEvent.ACTION_MOVE: {
-                if (mMagnifyRunnable != null
-                        && Math.abs(event.getY() - mDownY) > 24f) {
-                    removeCallbacks(mMagnifyRunnable);
-                    mMagnifyRunnable = null;
+                if (mCompactTouch == CompactTouch.PENDING && movedPastSlop(event)) {
+                    mCompactTouch = SliderGesture.vertical(event.getRawX() - mDownRawX,
+                            event.getRawY() - mDownRawY, mTouchSlop)
+                            ? CompactTouch.DRAGGING : CompactTouch.IDLE;
                 }
-                long now = android.os.SystemClock.uptimeMillis();
-                float dy = event.getY() - mLastY;
-                long dt = Math.max(1L, now - mDownTime);
-                float speed = Math.abs(event.getY() - mDownY) / dt * 1000f;
-                if (!mFastScrolling && speed > 2200f) {
-                    // a quick flick on the slider must scroll the page, not change the level
-                    mFastScrolling = true;
-                }
-                if (mFastScrolling) {
-                    scrollParentBy(-dy);
-                    mLastY = event.getY();
-                    return true;
-                }
-                mLastY = event.getY();
-                if (mMagnifyFired) {
-                    // the magnified bar owns the drag now; never re-apply here
-                    return true;
-                }
-                if (!mDragging && Math.abs(event.getY() - mDownY) <= 24f) {
-                    // still holding still (long-press in progress): keep frozen
-                    return true;
-                }
-                mDragging = true;
-                updateFromY(event.getY(), true);
+                if (mCompactTouch == CompactTouch.DRAGGING) updateFromY(event.getY(), true);
                 return true;
             }
             case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
-                mFastScrolling = false;
-                if (mMagnifyRunnable != null) {
-                    removeCallbacks(mMagnifyRunnable);
-                    mMagnifyRunnable = null;
-                }
-                if (getParent() != null) {
-                    getParent().requestDisallowInterceptTouchEvent(false);
-                }
-                if (!mMagnifyFired && mDragging) {
-                    updateFromY(event.getY(), true);
-                } else if (!mMagnifyFired && !mDragging) {
-                    // clean tap: on the bottom icon cycle the ringer state,
-                    // anywhere else keep the "tap sets the level" behaviour
-                    if (mRingerIconEnabled && inRingerIconArea(event)) {
-                        applyRingerState((mRingerState + 1) % 4);
-                    } else {
-                        updateFromY(event.getY(), true);
+                if (mCompactTouch == CompactTouch.DRAGGING
+                        || (mCompactTouch == CompactTouch.PENDING && !movedPastSlop(event))) {
+                    if (mCompactTouch == CompactTouch.PENDING) {
+                        mGlass.pulse(event.getX(), event.getY());
                     }
+                    updateFromY(event.getY(), true);
                 }
+                mCompactTouch = CompactTouch.IDLE;
+                return true;
+            case MotionEvent.ACTION_POINTER_DOWN:
+            case MotionEvent.ACTION_CANCEL:
+                mCompactTouch = CompactTouch.IDLE;
                 return true;
             default:
                 return super.onTouchEvent(event);
+        }
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        boolean handled = super.dispatchTouchEvent(event);
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            mWaterTouchY = event.getY();
+        } else if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
+            if (handled && mCompactTouch == CompactTouch.DRAGGING
+                    && PanelAppearance.get(getContext()).waterFill) {
+                float across = (event.getX() - mPillRect.left) / Math.max(1f, mPillRect.width());
+                float vertical = (mWaterTouchY - event.getY()) / Math.max(1f, mPillRect.height());
+                mWaterFill.onDrag(across, vertical);
+                scheduleWaterFrame();
+            }
+            mWaterTouchY = event.getY();
+        }
+        return handled;
+    }
+
+    private boolean onCompactTouch(MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                mDownRawX = event.getRawX();
+                mDownRawY = event.getRawY();
+                mRingerIconDown = mRingerIconEnabled && inRingerIconArea(event);
+                // Reserve the middle for level drags; the sides remain page-scroll targets.
+                mAdjustLaneDown = mPillRect.contains(event.getX(), event.getY())
+                        && SliderGesture.inAdjustLane(event.getX(), mPillRect.centerX(),
+                                mPillRect.width());
+                if (mAdjustLaneDown && getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                }
+                mCompactTouch = CompactTouch.PENDING;
+                removeCallbacks(mMagnifyRunnable);
+                postDelayed(mMagnifyRunnable, MAGNIFY_HOLD_MS);
+                return true;
+            case MotionEvent.ACTION_MOVE: {
+                float dx = event.getRawX() - mDownRawX, dy = event.getRawY() - mDownRawY;
+                if (mCompactTouch == CompactTouch.PENDING && movedPastSlop(event)) {
+                    removeCallbacks(mMagnifyRunnable);
+                    if (mAdjustLaneDown && SliderGesture.vertical(dx, dy, mTouchSlop)) {
+                        mCompactTouch = CompactTouch.DRAGGING;
+                        // Start from the current level, not where the finger landed.
+                        mDragStartProgress = mProgress;
+                        mDragStartRawY = mDownRawY + Math.copySign(mTouchSlop, dy);
+                    } else {
+                        mCompactTouch = CompactTouch.PASS_TO_PAGE;
+                        if (getParent() != null) {
+                            getParent().requestDisallowInterceptTouchEvent(false);
+                        }
+                    }
+                }
+                if (mCompactTouch == CompactTouch.DRAGGING) {
+                    updateFromDrag(event.getRawY());
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_POINTER_DOWN:
+                removeCallbacks(mMagnifyRunnable);
+                mCompactTouch = CompactTouch.IDLE;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                return true;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                removeCallbacks(mMagnifyRunnable);
+                if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                    if (mCompactTouch == CompactTouch.DRAGGING) {
+                        updateFromDrag(event.getRawY());
+                    } else if (mCompactTouch == CompactTouch.PENDING
+                            && mRingerIconDown && !movedPastSlop(event) && inRingerIconArea(event)) {
+                        applyRingerState((mRingerState + 1) % 4);
+                        mGlass.pulse(event.getX(), event.getY());
+                    } else if (mCompactTouch == CompactTouch.PENDING && !movedPastSlop(event)) {
+                        magnifyIfStill();
+                    }
+                }
+                mCompactTouch = CompactTouch.IDLE;
+                if (getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(false);
+                }
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private boolean movedPastSlop(MotionEvent event) {
+        return Math.abs(event.getRawX() - mDownRawX) > mTouchSlop
+                || Math.abs(event.getRawY() - mDownRawY) > mTouchSlop;
+    }
+
+    private void magnifyIfStill() {
+        if (mCompactTouch == CompactTouch.PENDING && isEnabled() && isShown()
+                && mMagnifyListener != null) {
+            mCompactTouch = CompactTouch.IDLE;
+            mMagnifyListener.onMagnifyRequested(this);
+        }
+    }
+
+    private void updateFromDrag(float rawY) {
+        if (!mPillRect.isEmpty()) {
+            float delta = (mDragStartRawY - rawY) / mPillRect.height();
+            updateFromFraction((float) mDragStartProgress / mMax + delta, true);
         }
     }
 
@@ -479,27 +688,19 @@ public class VerticalSeekBar extends View {
                 && Math.abs(event.getY() - cy) <= hit;
     }
 
-    /** Scrolls the enclosing QS page (used when the user flicks across the bar). */
-    private void scrollParentBy(float dy) {        android.view.ViewParent parent = getParent();
-        while (parent != null) {
-            if (parent instanceof com.android.systemui.qs.QsOutCanScrollView) {
-                ((com.android.systemui.qs.QsOutCanScrollView) parent)
-                        .scrollBy(0, Math.round(dy));
-                return;
-            }
-            parent = parent.getParent();
-        }
-    }
-
     private void updateFromY(float y, boolean fromUser) {
         if (mPillRect.isEmpty()) {
             return;
         }
-        float frac = (mPillRect.bottom - y) / mPillRect.height();
+        updateFromFraction((mPillRect.bottom - y) / mPillRect.height(), fromUser);
+    }
+
+    private void updateFromFraction(float frac, boolean fromUser) {
         frac = Math.max(0f, Math.min(1f, frac));
         int progress = Math.round(frac * mMax);
         if (progress != mProgress) {
             mProgress = progress;
+            updateWaterMotion();
             invalidate();
             if (mListener != null) {
                 mListener.onProgressChanged(this, progress, fromUser);

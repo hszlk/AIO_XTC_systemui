@@ -1,5 +1,7 @@
 package com.android.systemui.qs;
 
+import org.json.JSONObject;
+
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -116,6 +118,22 @@ public final class LrcUtil {
             }
         }
         return new ArrayList<Line>();
+    }
+
+    static List<Line> findNetEaseCache(String id) {
+        if (id == null || !id.matches("[0-9]{1,20}")) {
+            return Collections.emptyList();
+        }
+        File cache = new File("/sdcard/netease/cloudmusic/Cache/Lyric", id);
+        try {
+            List<Line> lines = parse(new JSONObject(readText(cache)).optString("lyric", ""));
+            if (!lines.isEmpty()) {
+                android.util.Log.i("NowPlaying", "NetEase shared lyric cache loaded");
+            }
+            return lines;
+        } catch (Exception ignored) {
+            return Collections.emptyList();
+        }
     }
 
     private static String sanitize(String t) {

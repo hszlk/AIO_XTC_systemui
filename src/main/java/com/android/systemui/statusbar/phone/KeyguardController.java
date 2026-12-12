@@ -92,6 +92,11 @@ public class KeyguardController extends IKeyguardCallbackInterface.Stub {
     /** Bound-state bookkeeping (vendor ignores this and may double-bind; harmless). */
     private volatile boolean mBound;
     private Boolean mLastReportedLocked;
+    private Runnable mLauncherConnectedCallback;
+
+    void setLauncherConnectedCallback(Runnable callback) {
+        mLauncherConnectedCallback = callback;
+    }
 
     private final ServiceConnection mConnection = new ServiceConnection() {
         @Override
@@ -107,6 +112,9 @@ public class KeyguardController extends IKeyguardCallbackInterface.Stub {
                 service.registerCallback(KeyguardController.this);
             } catch (Exception e) {
                 Log.e(TAG, "onServiceConnected#registerCallback error: " + e);
+            }
+            if (mLauncherConnectedCallback != null) {
+                mLauncherConnectedCallback.run();
             }
         }
 

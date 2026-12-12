@@ -160,3 +160,22 @@ $RECYCLE.BIN/
 /rebuild/tools/cleanup_repo.ps1
 /rebuild/tools/finalize_upload.ps1
 /rebuild/tools/*secret*
+
+# Current source tree: private inputs, SDK settings and generated output
+/inputs/*
+!/inputs/README.md
+!/inputs/manifest.json
+/signing/
+/outputs/
+**/.gradle/
+**/.kotlin/
+**/out/
+local.properties
+keystore.properties
+.env
+.env.*
+*.key
+*.pfx
+
+# The standard Gradle wrapper is a build tool, not an application artifact.
+!/sysui-fix/gradle/wrapper/gradle-wrapper.jar

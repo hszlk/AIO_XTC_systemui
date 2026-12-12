@@ -26,11 +26,13 @@ public class XtcNotificationListenerService extends NotificationListenerService 
 
     @Override
     public void onListenerConnected() {
+        NowPlayingBridge.connected(this);
         Log.i(TAG, "notification listener connected");
     }
 
     @Override
     public void onListenerDisconnected() {
+        NowPlayingBridge.disconnected(this);
         Log.i(TAG, "notification listener disconnected");
     }
 
@@ -62,12 +64,12 @@ public class XtcNotificationListenerService extends NotificationListenerService 
         if (sbn == null || sbn.getNotification() == null) {
             return;
         }
-        android.os.Bundle extras = sbn.getNotification().extras;
-        if (extras == null) {
-            return;
-        }
-        if (extras.containsKey("android.mediaSession") || extras.containsKey("SONG_NAME")) {
-            NowPlayingBridge.onNotificationRemoved(sbn.getKey());
-        }
+        NowPlayingBridge.onNotificationRemoved(sbn.getKey());
+    }
+
+    @Override
+    public void onDestroy() {
+        NowPlayingBridge.disconnected(this);
+        super.onDestroy();
     }
 }

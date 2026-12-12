@@ -1,15 +1,20 @@
 package com.android.systemui.screenrecord;
 
+import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.app.admin.DevicePolicyManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.media.MediaRecorder;
+import android.media.projection.IMediaProjection;
+import android.media.projection.IMediaProjectionManager;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
@@ -18,6 +23,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.telephony.TelephonyManager;
 import android.util.Log;
@@ -34,23 +40,37 @@ import java.io.PrintWriter;
  * exported=false).
  *
  * Responsibilities:
- *  - own the {@link ScreenMediaRecorder} capture pipeline (MediaProjection +
- *    MediaRecorder -> direct .mp4),
- *  - acquire the MediaProjection grant through
- *    {@link com.android.systemui.media.MediaProjectionPermissionActivity} when
- *    no grant has been obtained yet in this process,
+ *  - own the VIDEO capture pipeline, {@link ScreenMediaRecorder}
+ *    (mirrored virtual display + MediaRecorder -> H.264 mp4),
+ *  - own the DEVICE-AUDIO pipeline, {@link InternalAudioRecorder}
+ *    (AudioRecord -> AAC encoder -> audio-only mp4) and merge both tracks with
+ *    {@link AvMuxer} when the recording stops,
+ *  - use a MediaProjection on W4 or the privileged DisplayManager API on W5,
  *  - run the foreground notification (channel {@code screen_record}, id 4274)
  *    with a stop action and a max-duration backstop,
- *  - show/hide the {@link RecordingFloatController} overlay,
+ *  - show/hide the {@link RecordingFloatController} overlay (red dot + timer,
+ *    draggable; tap to stop),
  *  - export the finished clip and tell the user (InfoToast) where it went,
  *  - stop on screen-off / camera-in-use and clean every resource up.
  *
+ * <h3>Internal (device) audio - forced on by default</h3>
+ * <ul>
+ *   <li>W4 / API 27: no AudioPlaybackCapture exists, so the loopback mixer is
+ *       opened with {@code AudioRecord} source {@code REMOTE_SUBMIX}
+ *       (numeric 8) and encoded to AAC by {@link InternalAudioRecorder}.</li>
+ *   <li>W5 / API 30: the system display path uses the existing REMOTE_SUBMIX
+ *       fallback because it does not create a MediaProjection.</li>
+ *   <li>Any audio failure (permission, audio policy, codec) is logged and the
+ *       session continues as a SILENT recording - the UI/feature never breaks.</li>
+ * </ul>
+ *
  * Original APK logic: {@code screenrecord.RecordingService} + {@code screenrecord.f}
- * (ScreenMediaRecorder) + {@code screenrecord.b} (float window) +
- * {@code screenrecord.d} (storage). Reimplemented with public framework APIs
- * only: no RxJava (plain worker HandlerThread), no vendor album database
- * (MediaStore/media scanner instead), no cloud config (local 60 s / 100 MB
- * constants) and no telemetry.
+ * (ScreenMediaRecorder) + {@code screenrecord.e}
+ * (ScreenInternalAudioRecorder) + {@code screenrecord.g}
+ * (ScreenRecordingMuxer) + {@code screenrecord.b} (float window) +
+ * {@code screenrecord.d} (storage). No RxJava (plain worker HandlerThread), no vendor album database
+ * (MediaStore on API 29+, DCIM + media scanner on API 27), no cloud config and
+ * no telemetry.
  *
  * Intent contract (kept compatible with the original assistant directive and
  * with adb testing):
@@ -59,7 +79,6 @@ import java.io.PrintWriter;
  *     or {@code extra_use_audio} (boolean)
  *   - action {@code com.android.systemui.screenrecord.STOP}
  *   - action {@code com.android.systemui.screenrecord.STOP_FROM_NOTIF}
- *   - action {@code com.android.systemui.screenrecord.ABORT} (permission denied)
  */
 public class RecordingService extends Service implements MediaRecorder.OnInfoListener {
 
@@ -69,7 +88,6 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     public static final String ACTION_STOP = "com.android.systemui.screenrecord.STOP";
     public static final String ACTION_STOP_FROM_NOTIF =
             "com.android.systemui.screenrecord.STOP_FROM_NOTIF";
-    public static final String ACTION_ABORT = "com.android.systemui.screenrecord.ABORT";
 
     /** Original extra name: int ordinal of {@link ScreenRecordingAudioSource}. */
     public static final String EXTRA_USE_AUDIO = "extra_useAudio";
@@ -79,8 +97,8 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     public static final String EXTRA_RESULT_CODE = "extra_result_code";
     /** MediaProjection result data delivered by MediaProjectionPermissionActivity. */
     public static final String EXTRA_RESULT_DATA = "extra_result_data";
-    /** Set when the abort came from a denied permission dialog (user visible error). */
-    public static final String EXTRA_ABORT_VISIBLE = "extra_abort_visible";
+    private static final String EXTRA_FROM_QS = "extra_from_qs";
+    private static final String CAPTURE_VIDEO_OUTPUT = "android.permission.CAPTURE_VIDEO_OUTPUT";
 
     /** Maximum recording length (original RemoteRecordingConfig default). */
     public static final long MAX_RECORDING_MS = 0L; // unlimited (user request)
@@ -92,19 +110,13 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     private static final long MAX_DURATION_BACKSTOP_MS =
             MAX_RECORDING_MS > 0L ? MAX_RECORDING_MS + 5_000L : 0L;
     private static final long SERVICE_SHUTDOWN_DELAY_MS = 3_000L;
-    private static final long PERMISSION_TIMEOUT_MS = 60_000L;
-
+    private static final int ERROR_CAPTURE_PERMISSION = -2;
     private static final int STATE_IDLE = 0;
-    private static final int STATE_WAITING_PERMISSION = 1;
     private static final int STATE_STARTING = 2;
     private static final int STATE_RECORDING = 3;
     private static final int STATE_SAVING = 4;
 
     private static volatile int sState = STATE_IDLE;
-
-    /** MediaProjection grant cached for this process (consumed by one capture). */
-    private static volatile Intent sProjectionData;
-    private static volatile int sProjectionResultCode = -1;
 
     private static volatile File sLastSavedFile;
     private static volatile Uri sLastSavedUri;
@@ -119,11 +131,8 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     private BroadcastReceiver mInterruptReceiver;
     private CameraInUseMonitor.Watch mCameraWatch;
     private MediaProjection mProjection;
-    /** Grant obtained through the hidden system API (no consent dialog). */
-    private MediaProjection mSystemProjection;
     private Runnable mMaxDurationBackstop;
     private Runnable mShutdownTask;
-    private Runnable mPermissionWatchdog;
 
     private final MediaProjection.Callback mProjectionCallback = new MediaProjection.Callback() {
         @Override
@@ -175,8 +184,6 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
             handleStartRequest(intent);
         } else if (ACTION_STOP.equals(action) || ACTION_STOP_FROM_NOTIF.equals(action)) {
             requestStop();
-        } else if (ACTION_ABORT.equals(action)) {
-            abortStart(intent.getBooleanExtra(EXTRA_ABORT_VISIBLE, false));
         }
         return START_NOT_STICKY;
     }
@@ -190,7 +197,6 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     public void onDestroy() {
         Log.d(TAG, "onDestroy state=" + sState);
         cancelShutdown();
-        cancelPermissionWatchdog();
         cancelMaxDurationBackstop();
         unregisterInterruptReceiver();
         stopCameraWatch();
@@ -199,11 +205,17 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
         }
         final ScreenMediaRecorder recorder = mRecorder;
         mRecorder = null;
+        final InternalAudioRecorder audioRecorder = mInternalAudio;
+        mInternalAudio = null;
         Handler worker = mWorker;
         if (worker != null) {
             worker.post(new Runnable() {
                 @Override
                 public void run() {
+                    // Audio first: it owns its own AudioRecord/MediaCodec pair.
+                    if (audioRecorder != null) {
+                        audioRecorder.stop();
+                    }
                     if (recorder != null) {
                         recorder.stop();
                     }
@@ -227,6 +239,7 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     protected void dump(FileDescriptor fd, PrintWriter writer, String[] args) {
         writer.println("RecordingService state=" + sState
                 + " audio=" + mAudioSource
+                + " audioCaptureActive=" + (mInternalAudio != null)
                 + " lastSaved=" + sLastSavedFile
                 + " lastUri=" + sLastSavedUri);
     }
@@ -244,8 +257,7 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     /** True while a recording session owns the screen (starting/recording/saving). */
     public static boolean isBusy() {
         int state = sState;
-        return state == STATE_WAITING_PERMISSION || state == STATE_STARTING
-                || state == STATE_RECORDING || state == STATE_SAVING;
+        return state == STATE_STARTING || state == STATE_RECORDING || state == STATE_SAVING;
     }
 
     public static File getLastSavedFile() {
@@ -256,13 +268,24 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
         return sLastSavedUri;
     }
 
-    /** Starts a silent screen recording (no microphone). */
+    /**
+     * Starts a screen recording <b>with device sound</b> (the default entry
+     * point used by the QS tile and the assistant {@code VideoRecord}
+     * directive).
+     *
+     * <p>Audio source is {@link ScreenRecordingAudioSource#INTERNAL}. If the
+     * audio pipeline cannot start, the recording continues without sound.</p>
+     */
     public static void start(Context context) {
-        start(context, ScreenRecordingAudioSource.NONE);
+        start(context, ScreenRecordingAudioSource.INTERNAL);
     }
 
     /** Starts a screen recording with the requested audio source. */
     public static void start(Context context, ScreenRecordingAudioSource source) {
+        start(context, source, false);
+    }
+
+    private static void start(Context context, ScreenRecordingAudioSource source, boolean fromQs) {
         if (context == null) {
             return;
         }
@@ -270,10 +293,7 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
         Intent intent = new Intent(context, RecordingService.class);
         intent.setAction(ACTION_START);
         intent.putExtra(EXTRA_USE_AUDIO, audio.ordinal());
-        if (sProjectionData != null) {
-            intent.putExtra(EXTRA_RESULT_CODE, sProjectionResultCode);
-            intent.putExtra(EXTRA_RESULT_DATA, sProjectionData);
-        }
+        intent.putExtra(EXTRA_FROM_QS, fromQs);
         try {
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(intent);
@@ -299,12 +319,16 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
         }
     }
 
-    /** Starts when idle, stops when a session is active. */
+    /** Quick Settings entry: starts when idle, stops when a session is active. */
     public static void toggle(Context context) {
+        toggle(context, ScreenRecordingAudioSource.INTERNAL);
+    }
+
+    public static void toggle(Context context, ScreenRecordingAudioSource audioSource) {
         if (isBusy()) {
             stop(context);
         } else {
-            start(context);
+            start(context, audioSource, true);
         }
     }
 
@@ -358,70 +382,56 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
         }
         // A pending shutdown from the previous session must not kill this one.
         cancelShutdown();
-        cancelPermissionWatchdog();
         // Mandatory for startForegroundService() callers.
         startForegroundInternal();
+        sState = STATE_STARTING;
 
-        int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1);
-        Intent data = null;
+        boolean systemDisplay = Build.VERSION.SDK_INT >= 30;
+        if (systemDisplay && !intent.getBooleanExtra(EXTRA_FROM_QS, false)) {
+            Log.w(TAG, "system screen capture requires a Quick Settings request");
+            failStart(ERROR_CAPTURE_PERMISSION);
+            return;
+        }
+        Intent grant = null;
         try {
-            data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
+            if (!systemDisplay
+                    && intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                    == Activity.RESULT_OK) {
+                grant = intent.getParcelableExtra(EXTRA_RESULT_DATA);
+            }
         } catch (Throwable t) {
             Log.w(TAG, "unable to read projection data", t);
         }
-        if (resultCode >= 0 && data != null) {
-            sProjectionResultCode = resultCode;
-            sProjectionData = data;
-        }
         mAudioSource = resolveAudioSource(intent);
+        beginCapture(systemDisplay, grant);
+    }
 
-        if (sProjectionData == null) {
-            // A platform-signed SystemUI holds MEDIA_PROJECTION; on this build
-            // the public consent dialog is auto-denied by the watch, so obtain
-            // the grant directly through the hidden IMediaProjectionManager API
-            // (no user interaction), and only fall back to the consent activity
-            // when that is unavailable.
-            MediaProjection systemProjection = obtainSystemProjection();
-            if (systemProjection != null) {
-                mSystemProjection = systemProjection;
-                sState = STATE_STARTING;
-                beginCapture();
-                return;
-            }
-            sState = STATE_WAITING_PERMISSION;
-            schedulePermissionWatchdog();
-            if (!launchPermissionActivity()) {
-                abortStart(true);
-            }
-            return;
+    private boolean isSystemCaptureAllowed() {
+        if (checkSelfPermission(CAPTURE_VIDEO_OUTPUT) != PackageManager.PERMISSION_GRANTED) {
+            Log.w(TAG, "CAPTURE_VIDEO_OUTPUT is not granted");
+            return false;
         }
-        sState = STATE_STARTING;
-        beginCapture();
-    }
-
-    /** Guards against a permission activity that never returns a result. */
-    private void schedulePermissionWatchdog() {
-        cancelPermissionWatchdog();
-        mPermissionWatchdog = new Runnable() {
-            @Override
-            public void run() {
-                mPermissionWatchdog = null;
-                if (sState == STATE_WAITING_PERMISSION) {
-                    Log.w(TAG, "media projection permission dialog timed out");
-                    abortStart(false);
-                }
+        try {
+            DevicePolicyManager policy = getSystemService(DevicePolicyManager.class);
+            if (policy != null && !policy.getScreenCaptureDisabled(null)) {
+                return true;
             }
-        };
-        mMain.postDelayed(mPermissionWatchdog, PERMISSION_TIMEOUT_MS);
-    }
-
-    private void cancelPermissionWatchdog() {
-        if (mPermissionWatchdog != null && mMain != null) {
-            mMain.removeCallbacks(mPermissionWatchdog);
-            mPermissionWatchdog = null;
+            Log.w(TAG, "screen capture disabled or device policy unavailable");
+        } catch (RuntimeException e) {
+            Log.w(TAG, "could not check screen capture policy", e);
         }
+        return false;
     }
 
+    /**
+     * Resolves the requested audio source from the START intent.
+     *
+     * <p><b>Device sound is forced on by default</b> (this is a product
+     * requirement for both the W4 and W5 builds): when neither the vendor
+     * ordinal extra nor the convenience boolean is present, the session records
+     * the internal/device audio. Explicit extras are still honoured so the
+     * assistant/tests can request {@code NONE} or {@code MIC_AND_INTERNAL}.</p>
+     */
     private ScreenRecordingAudioSource resolveAudioSource(Intent intent) {
         if (intent.hasExtra(EXTRA_USE_AUDIO)) {
             try {
@@ -430,53 +440,58 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
                 Log.w(TAG, "bad audio source extra", t);
             }
         }
-        return intent.getBooleanExtra(EXTRA_USE_AUDIO_BOOL, false)
-                ? ScreenRecordingAudioSource.MIC : ScreenRecordingAudioSource.NONE;
-    }
-
-    private boolean launchPermissionActivity() {
-        try {
-            Intent request = new Intent(this,
-                    com.android.systemui.media.MediaProjectionPermissionActivity.class);
-            request.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            request.putExtra(
-                    com.android.systemui.media.MediaProjectionPermissionActivity.EXTRA_FROM_SYSTEMUI,
-                    true);
-            request.putExtra(EXTRA_USE_AUDIO, mAudioSource.ordinal());
-            startActivity(request);
-            return true;
-        } catch (Throwable t) {
-            Log.e(TAG, "unable to request media projection permission", t);
-            return false;
+        if (intent.hasExtra(EXTRA_USE_AUDIO_BOOL)) {
+            // Legacy boolean protocol: "record audio" -> internal device audio.
+            return intent.getBooleanExtra(EXTRA_USE_AUDIO_BOOL, false)
+                    ? ScreenRecordingAudioSource.INTERNAL
+                    : ScreenRecordingAudioSource.NONE;
         }
+        return ScreenRecordingAudioSource.INTERNAL;
     }
 
     // ------------------------------------------------------- device audio capture
 
-    /** Device-audio recorder (playback capture / submix loopback). */
+    /** Device-audio recorder (playback capture on 29+, REMOTE_SUBMIX on 27). */
     private InternalAudioRecorder mInternalAudio;
 
-    /** Starts capturing the device playback audio next to the video. */
-    private void startInternalAudio(MediaProjection projection) {
+    /**
+     * Starts the AAC audio pipeline next to the video. The resulting mp4 is
+     * merged into the clip by {@link AvMuxer} when the recording stops.
+     *
+     * <p>Failure is not fatal: the method logs the reason and the service keeps
+     * the video-only recording (degraded-to-silent mode).</p>
+     */
+    private void startAudioCapture(ScreenRecordingAudioSource source, MediaProjection projection) {
+        if (source == null || !source.usesAudio()) {
+            Log.d(TAG, "startAudioCapture: silent session requested");
+            return;
+        }
         try {
             File cacheDir = RecordingStorageHelper.getCacheDir(this);
             if (cacheDir == null) {
+                Log.w(TAG, "startAudioCapture: no cache dir, recording stays silent");
                 return;
             }
-            File wav = new File(cacheDir, "internal_audio.wav");
-            wav.delete();
-            InternalAudioRecorder rec = new InternalAudioRecorder(wav);
-            if (rec.start(this, projection)) {
-                mInternalAudio = rec;
+            File audioFile = new File(cacheDir,
+                    "audio_" + System.currentTimeMillis() + RecordingStorageHelper.FILE_SUFFIX);
+            if (audioFile.exists() && !audioFile.delete()) {
+                Log.w(TAG, "startAudioCapture: unable to clear stale " + audioFile);
+            }
+            InternalAudioRecorder recorder = new InternalAudioRecorder(audioFile);
+            if (recorder.start(this, projection, source)) {
+                mInternalAudio = recorder;
+                Log.i(TAG, "device audio capture active: " + source
+                        + " sdk=" + Build.VERSION.SDK_INT);
             } else {
-                Log.i(TAG, "device audio not available on this ROM; silent recording");
+                Log.w(TAG, "device audio capture unavailable (SDK " + Build.VERSION.SDK_INT
+                        + "); recording continues WITHOUT sound (degraded)");
             }
         } catch (Throwable t) {
-            Log.w(TAG, "startInternalAudio failed: " + t);
+            Log.w(TAG, "startAudioCapture failed; recording continues without sound: " + t);
         }
     }
 
-    /** Stops the device-audio capture; returns the wav or null. */
+    /** Stops the device-audio capture; returns the audio-only mp4 or null. */
     private File stopInternalAudio() {
         InternalAudioRecorder rec = mInternalAudio;
         mInternalAudio = null;
@@ -486,7 +501,8 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
         return rec.stop();
     }
 
-    private void beginCapture() {        mWorker.post(new Runnable() {
+    private void beginCapture(final boolean systemDisplay, final Intent grant) {
+        mWorker.post(new Runnable() {
             @Override
             public void run() {
                 int check = checkPreconditions(RecordingService.this);
@@ -495,16 +511,23 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
                     failStart(check);
                     return;
                 }
-                MediaProjection projection = createProjection();
-                if (projection == null) {
-                    failStart(-1);
+                if (systemDisplay && !isSystemCaptureAllowed()) {
+                    failStart(ERROR_CAPTURE_PERMISSION);
+                    return;
+                }
+                MediaProjection projection = systemDisplay ? null : createProjection(grant);
+                if (!systemDisplay && projection == null) {
+                    failStart(ERROR_CAPTURE_PERMISSION);
                     return;
                 }
                 MediaRecorder.OnInfoListener infoListener = RecordingService.this;
-                ScreenMediaRecorder recorder =
-                        new ScreenMediaRecorder(RecordingService.this, mAudioSource);
+                ScreenMediaRecorder recorder = new ScreenMediaRecorder(RecordingService.this);
                 try {
-                    recorder.start(projection, infoListener);
+                    if (systemDisplay) {
+                        recorder.startSystemCapture(infoListener);
+                    } else {
+                        recorder.start(projection, infoListener);
+                    }
                 } catch (Throwable t) {
                     Log.e(TAG, "ScreenMediaRecorder.start failed", t);
                     recorder.stop();
@@ -513,8 +536,7 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
                 }
                 mRecorder = recorder;
                 mProjection = projection;
-                // device-audio capture (W5 = playback capture, W4 = submix try)
-                startInternalAudio(projection);
+                startAudioCapture(mAudioSource, projection);
                 Handler main = mMain;
                 if (main != null) {
                     main.post(new Runnable() {
@@ -529,107 +551,60 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     }
 
     /**
-     * Obtains a MediaProjection through the hidden framework API
-     * android.media.projection.IMediaProjectionManager#createProjection.
-     *
-     * Android 8.1 does not enforce the hidden-API blacklist yet, and SystemUI is
-     * a platform-signed system uid with the MEDIA_PROJECTION permission, so the
-     * platform grants the projection directly (the same path the vendor 1.8.00
-     * SystemUI used).  Returns null when the hidden API is not usable.
+     * Obtains a MediaProjection through the same direct Binder path used by the
+     * vendor SystemUI. The hidden interfaces are intentionally called directly:
+     * this ROM's framework does not expose their methods to reflection.
      */
     private MediaProjection obtainSystemProjection() {
         try {
-            Class<?> serviceManager = Class.forName("android.os.ServiceManager");
-            Object binderObject = serviceManager.getMethod("getService", String.class)
-                    .invoke(null, "media_projection");
-            if (!(binderObject instanceof android.os.IBinder)) {
-                return null;
-            }
-            android.os.IBinder binder = (android.os.IBinder) binderObject;
-            Class<?> managerClass = Class.forName(
-                    "android.media.projection.IMediaProjectionManager");
-            Object manager = Class.forName("android.media.projection.IMediaProjectionManager$Stub")
-                    .getMethod("asInterface", android.os.IBinder.class)
-                    .invoke(null, binder);
+            IMediaProjectionManager manager = IMediaProjectionManager.Stub.asInterface(
+                    ServiceManager.getService("media_projection"));
             if (manager == null) {
+                Log.w(TAG, "media_projection service unavailable");
                 return null;
             }
-            int uid = android.os.Process.myUid();
-            String pkg = getPackageName();
-            // Android 8.x signature used by the vendor MediaProjectionManagerEx:
-            // createProjection(int uid, String packageName, int type, boolean isPermanentGrant)
-            Object projectionObj = managerClass
-                    .getMethod("createProjection", int.class, String.class, int.class, boolean.class)
-                    .invoke(manager, uid, pkg, 0, false);
-            if (projectionObj == null) {
+            IMediaProjection projection = manager.createProjection(
+                    getApplicationInfo().uid,
+                    getPackageName(),
+                    0,
+                    false);
+            if (projection == null) {
+                Log.w(TAG, "createProjection returned null");
                 return null;
             }
-            // Wrap the IMediaProjection binder into a public MediaProjection object.
-            // Preferred: hidden constructor MediaProjection(Context, IMediaProjection),
-            // the same trick the vendor helper uses.
-            try {
-                Class<?> projectionClass = Class.forName(
-                        "android.media.projection.IMediaProjection");
-                java.lang.reflect.Constructor<MediaProjection> ctor =
-                        MediaProjection.class.getDeclaredConstructor(Context.class, projectionClass);
-                ctor.setAccessible(true);
-                MediaProjection mediaProjection = ctor.newInstance(this, projectionObj);
-                if (mediaProjection != null) {
-                    Log.d(TAG, "obtained system MediaProjection (hidden ctor)");
-                    return mediaProjection;
-                }
-            } catch (Throwable ignored) {
-                // fall through to the interface accessor
-            }
-            try {
-                Object mediaProjection = Class.forName("android.media.projection.IMediaProjection")
-                        .getMethod("getMediaProjection")
-                        .invoke(projectionObj);
-                if (mediaProjection instanceof MediaProjection) {
-                    Log.d(TAG, "obtained system MediaProjection (interface)");
-                    return (MediaProjection) mediaProjection;
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "IMediaProjection.getMediaProjection failed: " + t);
-            }
+            MediaProjection mediaProjection = new MediaProjection(
+                    this,
+                    IMediaProjection.Stub.asInterface(projection.asBinder()));
+            Log.d(TAG, "obtained system MediaProjection (vendor Binder path)");
+            return mediaProjection;
         } catch (Throwable t) {
-            Log.w(TAG, "hidden MediaProjection unavailable: " + t);
+            Log.e(TAG, "vendor MediaProjection Binder path failed", t);
         }
         return null;
     }
 
-    private MediaProjection createProjection() {
-        MediaProjection hidden = mSystemProjection;
-        if (hidden != null) {
-            mSystemProjection = null;
-            try {
-                hidden.registerCallback(mProjectionCallback, mMain);
-            } catch (Throwable t) {
-                Log.w(TAG, "registerCallback on system projection failed", t);
-            }
-            return hidden;
-        }
-        Intent data = sProjectionData;
-        int resultCode = sProjectionResultCode;
-        if (data == null || resultCode < 0) {
-            Log.w(TAG, "createProjection: no grant available");
-            return null;
-        }
+    private MediaProjection createProjection(Intent grant) {
+        MediaProjection projection;
         try {
-            MediaProjectionManager manager = (MediaProjectionManager)
-                    getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-            if (manager == null) {
-                return null;
+            if (grant == null) {
+                projection = obtainSystemProjection();
+            } else {
+                MediaProjectionManager manager = getSystemService(MediaProjectionManager.class);
+                projection = manager == null ? null
+                        : manager.getMediaProjection(Activity.RESULT_OK, grant);
             }
-            MediaProjection projection = manager.getMediaProjection(resultCode, data);
-            if (projection != null) {
-                projection.registerCallback(mProjectionCallback, mMain);
-            }
-            return projection;
         } catch (Throwable t) {
             Log.e(TAG, "createProjection failed", t);
             return null;
         }
+        if (projection != null) {
+            try {
+                projection.registerCallback(mProjectionCallback, mMain);
+            } catch (Throwable t) {
+                Log.w(TAG, "registerCallback on system projection failed", t);
+            }
+        }
+        return projection;
     }
 
     private void onCaptureStarted() {
@@ -654,9 +629,6 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
             return;
         }
         sState = STATE_RECORDING;
-        sProjectionData = null;
-        sProjectionResultCode = -1;
-        cancelPermissionWatchdog();
         if (mFloatController != null) {
             mFloatController.show(SystemClock.elapsedRealtime());
         }
@@ -671,10 +643,6 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
     private void requestStop() {
         int state = sState;
         if (state == STATE_IDLE || state == STATE_SAVING) {
-            return;
-        }
-        if (state == STATE_WAITING_PERMISSION) {
-            abortStart(false);
             return;
         }
         sState = STATE_SAVING;
@@ -696,30 +664,37 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
         ScreenMediaRecorder recorder = mRecorder;
         mRecorder = null;
         File temp = recorder == null ? null : recorder.getOutputFile();
+        // Stop the audio pipeline first so its encoder is flushed before the
+        // projection is torn down; both files are final after this point.
+        File audioFile = stopInternalAudio();
         boolean cleanStop = false;
         if (recorder != null) {
             cleanStop = recorder.stop();
         }
-        File wav = stopInternalAudio();
         unregisterProjectionCallback();
         RecordingStorageHelper.SaveResult result = null;
         if (cleanStop) {
-            // device audio recorded? mux it into the clip before exporting
-            if (temp != null && wav != null && wav.length() > 44L) {
+            // Device audio captured? Merge it into the clip before exporting.
+            if (temp != null && audioFile != null && audioFile.length() > 0L) {
                 File muxed = new File(temp.getParentFile(),
                         temp.getName() + ".muxed");
-                if (AvMuxer.mux(temp, wav, muxed)) {
-                    Log.i(TAG, "device audio muxed into video");
+                if (AvMuxer.mux(temp, audioFile, muxed)) {
+                    Log.i(TAG, "device audio muxed into video: " + muxed.getName());
                     temp.delete();
                     temp = muxed;
                 } else {
-                    Log.w(TAG, "audio mux failed, keeping silent video");
+                    Log.w(TAG, "audio mux failed, keeping the silent video");
                 }
-                wav.delete();
+                if (!audioFile.delete()) {
+                    Log.w(TAG, "unable to delete temp audio " + audioFile);
+                }
             }
             result = RecordingStorageHelper.save(RecordingService.this, temp);
         } else {
             Log.w(TAG, "recorder did not stop cleanly, temp clip dropped");
+            if (audioFile != null && audioFile.exists() && !audioFile.delete()) {
+                Log.w(TAG, "unable to delete temp audio " + audioFile);
+            }
         }
         final RecordingStorageHelper.SaveResult saved = result;
         Handler main = mMain;
@@ -765,33 +740,20 @@ public class RecordingService extends Service implements MediaRecorder.OnInfoLis
         main.post(new Runnable() {
             @Override
             public void run() {
+                if (sState == STATE_SAVING) {
+                    return;
+                }
                 sState = STATE_IDLE;
-                sProjectionData = null;
-                sProjectionResultCode = -1;
                 if (mFloatController != null) {
                     mFloatController.hide();
                 }
                 int textRes = errorTextRes(code);
-                String message = textRes != 0 ? getString(textRes) : "录屏失败";
+                String message = code == ERROR_CAPTURE_PERMISSION ? "无法获取录屏权限"
+                        : textRes != 0 ? getString(textRes) : "录屏失败";
                 InfoToast.show(message);
                 shutdownService();
             }
         });
-    }
-
-    private void abortStart(boolean userVisible) {
-        Log.w(TAG, "abortStart userVisible=" + userVisible);
-        cancelPermissionWatchdog();
-        sState = STATE_IDLE;
-        sProjectionData = null;
-        sProjectionResultCode = -1;
-        if (mFloatController != null) {
-            mFloatController.hide();
-        }
-        if (userVisible) {
-            InfoToast.show("无法获取录屏权限");
-        }
-        shutdownService();
     }
 
     private void shutdownService() {

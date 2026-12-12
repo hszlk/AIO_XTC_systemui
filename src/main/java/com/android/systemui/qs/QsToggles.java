@@ -1,29 +1,42 @@
 package com.android.systemui.qs;
 
 import android.bluetooth.BluetoothAdapter;
+import android.app.AlertDialog;
+import android.app.NotificationManager;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.graphics.PixelFormat;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.wifi.WifiConfiguration;
 import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.telephony.TelephonyManager;
 import android.util.Log;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.Window;
 import android.view.WindowManager;
+import android.widget.Toast;
 
 import com.android.systemui.flashlight.FlashLightActivity;
+import com.android.systemui.flashlight.FlashlightStatus;
+import com.android.systemui.flashlight.FlashlightTorchController;
 import com.android.systemui.screenrecord.RecordingService;
+import com.android.systemui.screenrecord.ScreenRecordingAudioSource;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Method;
 
 /**
@@ -77,13 +90,10 @@ public class QsToggles {
         return TILE_LABELS[tileIndex];
     }
 
-    /** Eye-comfort overlay tint (warm amber, ~20% alpha). */
-    /** Pure warm amber; the strength is the View alpha (clear, not hazy). */
-    private static final int EYE_COMFORT_COLOR = 0xFFFFC979;
-    private static final float EYE_COMFORT_STRENGTH = 0.20f;
-
     private static final String PREF = "qs_toggles";
+    private static final String KEY_RECORD_SYSTEM_AUDIO = "record_system_audio";
     private static final String KEY_EYE = "eye_comfort";
+    private static final String KEY_EYE_MIGRATED = "eye_filter_migrated";
     private static final String KEY_AWAKE = "keep_awake";
     /** Saved SCREEN_OFF_TIMEOUT while keep-awake is on (restored on disable). */
     private static final String KEY_TIMEOUT_BACKUP = "screen_timeout_backup";
@@ -98,15 +108,21 @@ public class QsToggles {
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final Context mAppContext;
     private final SharedPreferences mPrefs;
+    private long mLastRecordTap = -1L;
+    private AlertDialog mRecordAudioDialog;
 
     private WifiManager mWifiManager;
     private BluetoothAdapter mBluetoothAdapter;
     private TelephonyManager mTelephony;
     private PowerManager mPowerManager;
     private AudioManager mAudioManager;
-    private View mEyeOverlay;
     private Listener mListener;
     private boolean mRegistered;
+
+    private final FlashlightStatus.Listener mFlashlightListener = (lit, sos) ->
+            mHandler.post(() -> {
+                if (mRegistered) notifyChanged(TILE_FLASHLIGHT, isOn(TILE_FLASHLIGHT));
+            });
 
     private final BroadcastReceiver mReceiver = new BroadcastReceiver() {
         @Override
@@ -139,9 +155,32 @@ public class QsToggles {
     }
 
     public void register() {
-        if (mRegistered) {
-            return;
+        if (mRegistered) return;
+        restoreSavedState();
+        setMonitoring(true);
+    }
+
+    void restoreSavedState() {
+        if (migrateEyeComfort() && mPrefs.getBoolean(KEY_EYE, false)) {
+            EyeComfortFilter.setEnabled(mAppContext, true, false);
         }
+        if (mPrefs.getBoolean(KEY_AWAKE, false)) {
+            setKeepAwakeInternal(true);
+        }
+    }
+
+    void setMonitoring(boolean active) {
+        if (!active) {
+            cancelScreenRecordTap();
+            if (mRecordAudioDialog != null) mRecordAudioDialog.dismiss();
+        }
+        if (active != mRegistered) {
+            if (active) startMonitoring();
+            else stopMonitoring();
+        }
+    }
+
+    private void startMonitoring() {
         mRegistered = true;
         IntentFilter filter = new IntentFilter();
         filter.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION);
@@ -155,27 +194,26 @@ public class QsToggles {
         } catch (Throwable t) {
             Log.w(TAG, "register receiver failed: " + t);
         }
-        if (mPrefs.getBoolean(KEY_EYE, false)) {
-            setEyeComfortInternal(true);
-        }
-        if (mPrefs.getBoolean(KEY_AWAKE, false)) {
-            setKeepAwakeInternal(true);
-        }
+        FlashlightStatus.addListener(mFlashlightListener);
         refreshAll();
         mHandler.postDelayed(mPollTask, 10_000L);
     }
 
     public void unregister() {
+        setMonitoring(false);
+        // keep-awake survives QS panel rebuilds: re-apply the long timeout
+        if (mPrefs.getBoolean(KEY_AWAKE, false)) {
+            setKeepAwakeInternal(true);
+        }
+    }
+
+    private void stopMonitoring() {
         mRegistered = false;
+        FlashlightStatus.removeListener(mFlashlightListener);
         mHandler.removeCallbacksAndMessages(null);
         try {
             mAppContext.unregisterReceiver(mReceiver);
         } catch (Throwable ignored) {
-        }
-        removeEyeOverlay();
-        // keep-awake survives QS panel rebuilds: re-apply the long timeout
-        if (mPrefs.getBoolean(KEY_AWAKE, false)) {
-            setKeepAwakeInternal(true);
         }
     }
 
@@ -202,7 +240,7 @@ public class QsToggles {
             case TILE_SCREEN_RECORD:
                 return RecordingService.isRecording();
             case TILE_EYE_COMFORT:
-                return mPrefs.getBoolean(KEY_EYE, false);
+                return EyeComfortFilter.isEnabled();
             case TILE_KEEP_AWAKE:
                 return mPrefs.getBoolean(KEY_AWAKE, false);
             case TILE_AIRPLANE:
@@ -244,6 +282,19 @@ public class QsToggles {
                 break;
             case TILE_FLASHLIGHT:
                 try {
+                    if (FlashlightTorchController.shouldUseTorch(mContext)) {
+                        // W5 (SDK >= 30 + torch camera): the vendor tile drives the
+                        // hardware torch directly - no activity, no white screen.
+                        boolean ok = FlashlightTorchController.getInstance(mContext)
+                                .setTorchEnabled(target);
+                        if (ok) {
+                            FlashlightStatus.setTorch(target);
+                        } else {
+                            Log.w(TAG, "torch rejected (camera in use?)");
+                        }
+                        notifyChanged(index, isOn(index));
+                        return;
+                    }
                     FlashLightActivity.toggle(mContext);
                 } catch (Throwable t) {
                     Log.w(TAG, "flashlight toggle failed: " + t);
@@ -251,15 +302,18 @@ public class QsToggles {
                 break;
             case TILE_SCREEN_RECORD:
                 try {
-                    RecordingService.toggle(mContext);
+                    RecordingService.toggle(mContext, mPrefs.getBoolean(KEY_RECORD_SYSTEM_AUDIO, true)
+                            ? ScreenRecordingAudioSource.INTERNAL : ScreenRecordingAudioSource.NONE);
                 } catch (Throwable t) {
                     Log.w(TAG, "screen record toggle failed: " + t);
                 }
                 break;
             case TILE_EYE_COMFORT:
-                mPrefs.edit().putBoolean(KEY_EYE, target).apply();
-                setEyeComfortInternal(target);
-                notifyChanged(index, target);
+                if (migrateEyeComfort()
+                        && EyeComfortFilter.setEnabled(mAppContext, target, true)) {
+                    mPrefs.edit().putBoolean(KEY_EYE, target).apply();
+                }
+                notifyChanged(index, isOn(index));
                 return;
             case TILE_KEEP_AWAKE:
                 mPrefs.edit().putBoolean(KEY_AWAKE, target).apply();
@@ -282,6 +336,51 @@ public class QsToggles {
                 return;
         }
         notifyChanged(index, target);
+    }
+
+    boolean onScreenRecordTap() {
+        long now = SystemClock.uptimeMillis();
+        if (mLastRecordTap < 0 || now - mLastRecordTap > ViewConfiguration.getDoubleTapTimeout()) {
+            mLastRecordTap = now;
+            return false;
+        }
+        cancelScreenRecordTap();
+        toggle(TILE_SCREEN_RECORD);
+        return true;
+    }
+
+    void cancelScreenRecordTap() {
+        mLastRecordTap = -1L;
+    }
+
+    void showRecordingAudioOptions(View tile) {
+        cancelScreenRecordTap();
+        IBinder token = tile.getWindowToken();
+        if (mRecordAudioDialog != null || token == null) return;
+        int selected = mPrefs.getBoolean(KEY_RECORD_SYSTEM_AUDIO, true) ? 0 : 1;
+        AlertDialog dialog = new AlertDialog.Builder(mContext,
+                android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("录屏声音")
+                .setSingleChoiceItems(new String[]{"录入系统声音", "不录入系统声音"}, selected,
+                        (choice, index) -> {
+                            mPrefs.edit().putBoolean(KEY_RECORD_SYSTEM_AUDIO, index == 0).apply();
+                            choice.dismiss();
+                        })
+                .setNegativeButton(android.R.string.cancel, null)
+                .create();
+        Window window = dialog.getWindow();
+        WindowManager.LayoutParams params = window.getAttributes();
+        params.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG;
+        params.token = token;
+        window.setAttributes(params);
+        dialog.setOnDismissListener(choice -> mRecordAudioDialog = null);
+        try {
+            dialog.show();
+            mRecordAudioDialog = dialog;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "cannot open recording audio options", error);
+            Toast.makeText(mContext, "无法打开录屏声音设置", Toast.LENGTH_SHORT).show();
+        }
     }
 
     public void refreshAll() {
@@ -379,44 +478,17 @@ public class QsToggles {
 
     // ------------------------------------------------------- do not disturb
 
-    /**
-     * Real system DND (user request: new messages must NOT pop the top-left
-     * banner). INTERRUPTION_FILTER_ALARMS suppresses notification banners and
-     * sounds while alarms keep ringing (kids-watch requirement). The vendor
-     * launcher honours zen mode, so its message banner stays hidden too.
-     */
     private boolean isDndEnabled() {
-        try {
-            android.app.NotificationManager nm = (android.app.NotificationManager)
-                    mAppContext.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                int filter = nm.getCurrentInterruptionFilter();
-                return filter == android.app.NotificationManager.INTERRUPTION_FILTER_ALARMS
-                        || filter == android.app.NotificationManager.INTERRUPTION_FILTER_NONE;
-            }
-        } catch (Throwable ignored) {
-        }
-        if (mAudioManager != null) {
-            try {
-                return mAudioManager.getRingerMode() == AudioManager.RINGER_MODE_SILENT;
-            } catch (Throwable ignored) {
-            }
-        }
-        return false;
+        return Settings.Global.getInt(mAppContext.getContentResolver(), "zen_mode", 0) != 0;
     }
 
     private void setDndEnabled(boolean enabled) {
         try {
-            android.app.NotificationManager nm = (android.app.NotificationManager)
-                    mAppContext.getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationManager nm = mAppContext.getSystemService(NotificationManager.class);
             if (nm != null) {
-                // user spec: DND ONLY suppresses notifications (banners etc.),
-                // sounds/ringer stay untouched -> FILTER_ALARMS keeps alarms
-                // ringing and is the lightest system zen level that hides
-                // notification popups
                 nm.setInterruptionFilter(enabled
-                        ? android.app.NotificationManager.INTERRUPTION_FILTER_ALARMS
-                        : android.app.NotificationManager.INTERRUPTION_FILTER_ALL);
+                        ? NotificationManager.INTERRUPTION_FILTER_ALARMS
+                        : NotificationManager.INTERRUPTION_FILTER_ALL);
             }
         } catch (Throwable t) {
             Log.w(TAG, "dnd toggle failed: " + t);
@@ -734,64 +806,23 @@ public class QsToggles {
         }
     }
 
-    // ---------------------------------------------------- eye comfort overlay
+    // ----------------------------------------------------------- eye comfort
 
-    private void setEyeComfortInternal(boolean enabled) {
-        if (enabled) {
-            addEyeOverlay();
-        } else {
-            removeEyeOverlay();
-        }
-    }
-
-    private void addEyeOverlay() {
-        if (mEyeOverlay != null) {
-            return;
-        }
-        try {
-            WindowManager wm = (WindowManager) mAppContext.getSystemService(Context.WINDOW_SERVICE);
-            if (wm == null) {
-                return;
+    private boolean migrateEyeComfort() {
+        if (!mPrefs.getBoolean(KEY_EYE_MIGRATED, false)) {
+            // An upgrade from the panel-driver implementation must not stack both filters.
+            File legacyPanel = new File("/sys/class/graphics/fb0/eyeshield_mode");
+            if (mPrefs.getBoolean(KEY_EYE, false) && legacyPanel.exists()) {
+                try (FileOutputStream output = new FileOutputStream(legacyPanel)) {
+                    output.write(new byte[] {'0', '\n'});
+                } catch (IOException | SecurityException error) {
+                    Log.w(TAG, "unable to clear the previous panel filter", error);
+                    return false;
+                }
             }
-            android.util.DisplayMetrics dm = mAppContext.getResources().getDisplayMetrics();
-            int oversize = Math.max(dm.widthPixels, dm.heightPixels) + 200;
-            View view = new View(mAppContext);
-            // night-mask technique: a SOLID colour whose View alpha carries the
-            // strength - stays clear instead of turning hazy grey
-            view.setBackgroundColor(EYE_COMFORT_COLOR);
-            view.setAlpha(EYE_COMFORT_STRENGTH);
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    oversize, oversize,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT);
-            lp.gravity = android.view.Gravity.CENTER;
-            lp.setTitle("EyeComfortFilter");
-            lp.packageName = mAppContext.getPackageName();
-            wm.addView(view, lp);
-            mEyeOverlay = view;
-        } catch (Throwable t) {
-            Log.w(TAG, "eye comfort overlay failed: " + t);
+            mPrefs.edit().putBoolean(KEY_EYE_MIGRATED, true).apply();
         }
-    }
-
-    private void removeEyeOverlay() {
-        if (mEyeOverlay == null) {
-            return;
-        }
-        final View view = mEyeOverlay;
-        mEyeOverlay = null;
-        try {
-            view.animate().alpha(0f).setDuration(150L).start();
-            WindowManager wm = (WindowManager) mAppContext.getSystemService(Context.WINDOW_SERVICE);
-            if (wm != null) {
-                wm.removeView(view);
-            }
-        } catch (Throwable ignored) {
-        }
+        return true;
     }
 
     // ------------------------------------------------------ keep screen awake

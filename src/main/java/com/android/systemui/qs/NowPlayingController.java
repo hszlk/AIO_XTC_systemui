@@ -1,7 +1,10 @@
 package com.android.systemui.qs;
 
 import android.content.ComponentName;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
@@ -48,8 +51,14 @@ public class NowPlayingController implements MusicCardView.Callback {
     private static final int PLAY_STATE_PLAYING = 16;
 
     private final Context mContext;
-    private final MusicCardView mCard;
+    interface MediaDisplay {
+        void setMedia(String title, String artist, Bitmap art, boolean playing);
+    }
+
+    private final MediaDisplay mCard;
+    private final boolean mShowArtwork;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final LyricsLoader mLyricsLoader = new LyricsLoader(mHandler);
     private MediaSessionManager mSessionManager;
     private ComponentName mListenerComponent;
     private MediaSessionManager.OnActiveSessionsChangedListener mSessionsListener;
@@ -57,15 +66,46 @@ public class NowPlayingController implements MusicCardView.Callback {
     private MediaController.Callback mCallback;
     private String mNotificationKey;
     private boolean mPolling;
+    private boolean mAttached;
+    private boolean mPanelOpen;
+    private boolean mInteractive = true;
+    private boolean mScreenReceiverRegistered;
+    private final BroadcastReceiver mScreenReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            mInteractive = Intent.ACTION_SCREEN_ON.equals(intent.getAction());
+            if (!mInteractive) {
+                stopPolling();
+                mCard.setMedia("", "", null, false);
+                clearArtwork();
+                mAudioOnlyPkg = null;
+                sleepMedia();
+            } else if (mPanelOpen) {
+                beginVisible();
+            } else if (LyricsFloat.isShowing()) {
+                NowPlayingBridge.setListener(mBridgeListener);
+                NowPlayingBridge.replay();
+                pollActiveSession();
+                startLyricUpdates();
+            }
+        }
+    };
     private boolean mSessionAccessDenied;
     private int mDeniedPolls;
     private String mLastTitle = "";
     private String mLastArtist = "";
-    private Bitmap mLastArt;
     private java.util.List<LrcUtil.Line> mLyrics = java.util.Collections.emptyList();
     private boolean mLyricLineTaskRunning;
     private int mDeadSessionMisses;
-    private int mArtSeq;
+    private volatile int mArtSeq;
+    private static final int COVER_EDGE = 192;
+    private final java.util.concurrent.ThreadPoolExecutor mCovers =
+            new java.util.concurrent.ThreadPoolExecutor(0, 1, 2, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<Runnable>(1),
+                    task -> new Thread(() -> {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        task.run();
+                    }, "nowplaying-cover"),
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
     private String mCurrentArtUri;
     private String mFailedArtUri;
     private long mNextArtTry;
@@ -79,19 +119,28 @@ public class NowPlayingController implements MusicCardView.Callback {
     private android.app.PendingIntent mNotifPrev;
     private android.app.PendingIntent mNotifNext;
     private android.app.PendingIntent mNotifPlayPause;
+    private android.app.PendingIntent mNotifOpenPlayer;
     /** Package currently shown by the audio-only fallback (no session/no notif). */
     private String mAudioOnlyPkg;
 
     public NowPlayingController(Context context, MusicCardView card) {
+        this(context, card::setMedia, true);
+        card.setCallback(this);
+    }
+
+    NowPlayingController(Context context, MediaDisplay card) {
+        this(context, card, false);
+    }
+
+    private NowPlayingController(Context context, MediaDisplay card, boolean showArtwork) {
         mContext = context.getApplicationContext();
         mCard = card;
-        mCard.setCallback(this);
+        mShowArtwork = showArtwork;
         // default: no music -> no card (the card used to stay VISIBLE forever)
         mCard.setMedia("", "", null, false);
     }
 
-    public void attach() {
-        NowPlayingBridge.setListener(new NowPlayingBridge.Listener() {
+    private final NowPlayingBridge.Listener mBridgeListener = new NowPlayingBridge.Listener() {
             @Override
             public void onMediaNotification(Object notification, String key) {
                 if (notification instanceof android.app.Notification) {
@@ -109,30 +158,66 @@ public class NowPlayingController implements MusicCardView.Callback {
                     }
                 }
             }
-        });
-        startPolling();
+        };
+
+    public void attach() {
+        mAttached = true;
+        android.os.PowerManager power = (android.os.PowerManager)
+                mContext.getSystemService(Context.POWER_SERVICE);
+        mInteractive = power == null || power.isInteractive();
+        if (!mScreenReceiverRegistered) {
+            IntentFilter screen = new IntentFilter(Intent.ACTION_SCREEN_ON);
+            screen.addAction(Intent.ACTION_SCREEN_OFF);
+            try {
+                mContext.registerReceiver(mScreenReceiver, screen);
+                mScreenReceiverRegistered = true;
+            } catch (RuntimeException ignored) { }
+        }
+        if (mPanelOpen) beginVisible();
     }
 
     public void detach() {
+        mAttached = false;
         pause();
-        stopPolling();
-        NowPlayingBridge.setListener(null);
-        releaseController();
+        if (mScreenReceiverRegistered) {
+            mScreenReceiverRegistered = false;
+            try { mContext.unregisterReceiver(mScreenReceiver); }
+            catch (RuntimeException ignored) { }
+        }
     }
 
     /** Panel opened: start event-driven discovery (zero cost while closed). */
     public void resume() {
+        if (mPanelOpen) return;
+        mPanelOpen = true;
+        if (mAttached) beginVisible();
+    }
+
+    private void beginVisible() {
+        if (!mInteractive) return;
+        NowPlayingBridge.setListener(mBridgeListener);
+        NowPlayingBridge.replay();
         startPolling();
+        if (LyricsFloat.isShowing()) startLyricUpdates();
     }
 
     /** Panel closed: stop everything - the card is not visible anyway. */
     public void pause() {
+        mPanelOpen = false;
         stopPolling();
+        mCard.setMedia("", "", null, false);
+        clearArtwork();
+        mAudioOnlyPkg = null;
+        if (!mAttached || !mInteractive || !LyricsFloat.isShowing()) sleepMedia();
     }
 
-    /** Re-applies the last media notification (panel re-created etc.). */
-    public void replayLast() {
-        NowPlayingBridge.replay();
+    private void sleepMedia() {
+        NowPlayingBridge.setListener(null);
+        releaseController();
+        releaseNotificationMode();
+        mLyricsLoader.close();
+        mHandler.removeCallbacks(mLyricLineTask);
+        mLyricLineTaskRunning = false;
     }
 
     // ------------------------------------------------------------- polling
@@ -155,7 +240,7 @@ public class NowPlayingController implements MusicCardView.Callback {
                     public void onActiveSessionsChanged(
                             java.util.List<MediaController> controllers) {
                         // the player set changed - re-grab immediately
-                        pollActiveSession();
+                        if (mPolling) pollActiveSession();
                     }
                 };
                 mSessionManager.addOnActiveSessionsChangedListener(mSessionsListener,
@@ -200,14 +285,43 @@ public class NowPlayingController implements MusicCardView.Callback {
         public void run() {
             // desktop-lyrics mode: keep following the song even with the
             // panel closed, as long as the caption is on screen
-            if (!LyricsFloat.isShowing()) {
+            if (!mInteractive || !LyricsFloat.isShowing()) {
                 mLyricLineTaskRunning = false;
+                if (!mPanelOpen) sleepMedia();
                 return;
             }
             updateLyricLine();
-            mHandler.postDelayed(this, 500L);
+            // Paused tracks and title fallbacks do not need a twice-a-second
+            // wakeup. Active lyric lines follow their next timestamp.
+            mHandler.postDelayed(this, nextLyricDelay());
         }
     };
+
+    private void startLyricUpdates() {
+        if (mInteractive && LyricsFloat.isShowing() && !mLyricLineTaskRunning) {
+            mLyricLineTaskRunning = true;
+            mHandler.post(mLyricLineTask);
+        }
+    }
+
+    private long nextLyricDelay() {
+        if (mLyrics.isEmpty() || mController == null) return 5_000L;
+        PlaybackState state = mController.getPlaybackState();
+        if (state == null || state.getState() != PlaybackState.STATE_PLAYING
+                || state.getPlaybackSpeed() <= 0f) return 5_000L;
+        long position = state.getPosition();
+        if (state.getLastPositionUpdateTime() > 0) {
+            position += (long) (Math.max(0L, android.os.SystemClock.elapsedRealtime()
+                    - state.getLastPositionUpdateTime()) * state.getPlaybackSpeed());
+        }
+        for (LrcUtil.Line line : mLyrics) {
+            if (line.timeMs > position) {
+                return Math.max(100L, Math.min(5_000L,
+                        (long) ((line.timeMs - position) / state.getPlaybackSpeed()) + 10L));
+            }
+        }
+        return 5_000L;
+    }
 
     /** Grabs the session of whatever is playing (global, any player). */
     private void pollActiveSession() {
@@ -281,7 +395,7 @@ public class NowPlayingController implements MusicCardView.Callback {
                 Log.w(TAG, "getActiveSessions denied, card hidden until access granted");
             }
             mDeniedPolls++;
-            if (mController == null) {
+            if (mController == null && !mNotifMode) {
                 mCard.setMedia("", "", null, false);
             }
         } catch (Throwable t) {
@@ -298,7 +412,7 @@ public class NowPlayingController implements MusicCardView.Callback {
         }
         Parcelable token = notification.extras.getParcelable(EXTRA_MEDIA_SESSION);
         if (token instanceof MediaSession.Token) {
-            mNotifMode = false;
+            if (mNotifMode) releaseNotificationMode();
             mNotificationKey = key;
             MediaController controller = new MediaController(mContext, (MediaSession.Token) token);
             if (mController != null && token.equals(mController.getSessionToken())) {
@@ -321,9 +435,8 @@ public class NowPlayingController implements MusicCardView.Callback {
      * PendingIntents (there is no MediaController to talk to).
      */
     private void bindNotification(android.app.Notification notification, String key) {
+        if (mController != null) releaseController();
         mNotificationKey = key;
-        mController = null;
-        mCallback = null;
         mNotifMode = true;
         android.os.Bundle ex = notification.extras;
         String title = ex.getString(EXTRA_SONG_NAME, "");
@@ -332,9 +445,10 @@ public class NowPlayingController implements MusicCardView.Callback {
         mNotifPrev = ex.getParcelable(EXTRA_PREV_INTENT);
         mNotifNext = ex.getParcelable(EXTRA_NEXT_INTENT);
         mNotifPlayPause = ex.getParcelable(EXTRA_PLAY_PAUSE_INTENT);
+        if (!mShowArtwork) mNotifOpenPlayer = notification.contentIntent;
 
         Bitmap art = null;
-        try {
+        if (mPanelOpen && mShowArtwork) try {
             Parcelable iconObj = ex.getParcelable("android.largeIcon");
             if (iconObj instanceof android.graphics.drawable.Icon) {
                 // Icon.getBitmap() is @hide on the public SDK: render the
@@ -342,8 +456,8 @@ public class NowPlayingController implements MusicCardView.Callback {
                 android.graphics.drawable.Drawable d =
                         ((android.graphics.drawable.Icon) iconObj).loadDrawable(mContext);
                 if (d != null) {
-                    int w = Math.max(1, d.getIntrinsicWidth());
-                    int h = Math.max(1, d.getIntrinsicHeight());
+                    int w = Math.max(1, Math.min(COVER_EDGE, d.getIntrinsicWidth()));
+                    int h = Math.max(1, Math.min(COVER_EDGE, d.getIntrinsicHeight()));
                     Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                     android.graphics.Canvas c = new android.graphics.Canvas(bmp);
                     d.setBounds(0, 0, w, h);
@@ -355,8 +469,10 @@ public class NowPlayingController implements MusicCardView.Callback {
         }
         mLastTitle = title == null ? "" : title;
         mLastArtist = artist == null ? "" : artist;
-        mLastArt = art;
-        mCard.setMedia(mLastTitle, mLastArtist, art, mNotifPlaying);
+        if (mPanelOpen) mCard.setMedia(mLastTitle, mLastArtist, art, mNotifPlaying);
+        if (LyricsFloat.isShowing()) {
+            requestLyrics(null);
+        }
         Log.i(TAG, "notification-mode music: " + mLastTitle + " / " + mLastArtist
                 + " playing=" + mNotifPlaying);
     }
@@ -438,11 +554,11 @@ public class NowPlayingController implements MusicCardView.Callback {
                 if (cs != null && cs.length() > 0) {
                     label = cs.toString();
                 }
-                android.graphics.drawable.Drawable icon =
-                        mContext.getPackageManager().getApplicationIcon(ai);
+                android.graphics.drawable.Drawable icon = mShowArtwork && mPanelOpen
+                        ? mContext.getPackageManager().getApplicationIcon(ai) : null;
                 if (icon != null) {
-                    int w = Math.max(1, icon.getIntrinsicWidth());
-                    int h = Math.max(1, icon.getIntrinsicHeight());
+                    int w = Math.max(1, Math.min(COVER_EDGE, icon.getIntrinsicWidth()));
+                    int h = Math.max(1, Math.min(COVER_EDGE, icon.getIntrinsicHeight()));
                     Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                     android.graphics.Canvas c = new android.graphics.Canvas(bmp);
                     icon.setBounds(0, 0, w, h);
@@ -454,7 +570,6 @@ public class NowPlayingController implements MusicCardView.Callback {
             mAudioOnlyPkg = pkg;
             mLastTitle = label;
             mLastArtist = "正在播放";
-            mLastArt = art;
             mCard.setMedia(label, "正在播放", art, true);
             Log.i(TAG, "audio-only fallback: " + pkg + " (" + label + ")");
             return true;
@@ -471,32 +586,35 @@ public class NowPlayingController implements MusicCardView.Callback {
         mNotifPrev = null;
         mNotifNext = null;
         mNotifPlayPause = null;
+        mNotifOpenPlayer = null;
         mNotificationKey = null;
         mLastTitle = "";
         mLastArtist = "";
-        mLastArt = null;
+        mLyricsLoader.clear();
+        mLyrics = java.util.Collections.emptyList();
         mCard.setMedia("", "", null, false);
     }
 
     // -------------------------------------------------------------- binding
 
     private void bindController(MediaController controller) {
+        if (mNotifMode) releaseNotificationMode();
         releaseController();
         mController = controller;
         mCallback = new MediaController.Callback() {
             @Override
             public void onMetadataChanged(MediaMetadata metadata) {
-                applyCard();
+                if (mController == controller) applyCard();
             }
 
             @Override
             public void onPlaybackStateChanged(PlaybackState state) {
-                applyCard();
+                if (mController == controller) applyCard();
             }
 
             @Override
             public void onSessionDestroyed() {
-                releaseController();
+                if (mController == controller) releaseController();
             }
         };
         try {
@@ -540,6 +658,7 @@ public class NowPlayingController implements MusicCardView.Callback {
         }
         if (md == null) {
             // session alive but nothing published yet: hide, keep bound
+            clearArtwork();
             mCard.setMedia("", "", null, false);
             return;
         }
@@ -555,6 +674,17 @@ public class NowPlayingController implements MusicCardView.Callback {
         if (artist == null || artist.isEmpty()) {
             artist = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
         }
+        mLastTitle = title == null ? "" : title;
+        mLastArtist = artist == null ? "" : artist;
+        if (LyricsFloat.isShowing()) {
+            requestLyrics(md);
+            updateLyricLine();
+        }
+        if (!mPanelOpen) return;
+        if (!mShowArtwork) {
+            mCard.setMedia(title, artist, null, s == PlaybackState.STATE_PLAYING);
+            return;
+        }
         Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
         if (art == null) {
             art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
@@ -568,14 +698,8 @@ public class NowPlayingController implements MusicCardView.Callback {
                 artUri = null;
             }
         }
-        mLastTitle = title == null ? "" : title;
-        mLastArtist = artist == null ? "" : artist;
-        mLastArt = art;
+        if (mCurrentArtUri != null && !mCurrentArtUri.equals(artUri)) clearArtwork();
         mCard.setMedia(title, artist, art, s == PlaybackState.STATE_PLAYING);
-        rebuildLyrics(md, mLastTitle, mLastArtist);
-        if (LyricsFloat.isShowing()) {
-            updateLyricLine();
-        }
         // many players (NetEase etc.) only publish a cover URI, not a bitmap
         if (art == null && artUri != null && !artUri.isEmpty()) {
             loadArtAsync(artUri);
@@ -593,51 +717,49 @@ public class NowPlayingController implements MusicCardView.Callback {
         }
         mCurrentArtUri = uri;
         final int seq = ++mArtSeq;
-        new Thread(new Runnable() {
+        mCovers.execute(new Runnable() {
             @Override
             public void run() {
                 Bitmap bmp = null;
+                if (seq != mArtSeq) return;
                 try {
                     if (uri.startsWith("http://") || uri.startsWith("https://")) {
-                        bmp = fetchHttpArt(uri);
+                        bmp = fetchHttpArt(uri, seq);
                     } else {
-                        android.content.res.AssetFileDescriptor afd =
+                        try (android.content.res.AssetFileDescriptor afd =
                                 mContext.getContentResolver().openAssetFileDescriptor(
-                                        android.net.Uri.parse(uri), "r");
-                        if (afd != null) {
-                            bmp = decodeFd(afd.getFileDescriptor());
-                            try {
-                                afd.close();
-                            } catch (Throwable ignored) {
-                            }
+                                        android.net.Uri.parse(uri), "r")) {
+                            if (afd != null && seq == mArtSeq) bmp = decodeFd(afd.getFileDescriptor());
                         }
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "cover load failed: " + t);
                 }
                 if (seq != mArtSeq) {
-                    return;
-                }
-                if (bmp == null) {
-                    mFailedArtUri = uri;
-                    mNextArtTry = android.os.SystemClock.elapsedRealtime() + 30000L;
+                    if (bmp != null) bmp.recycle();
                     return;
                 }
                 final Bitmap artFinal = bmp;
                 mHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (seq != mArtSeq) {
+                        if (!mPanelOpen || seq != mArtSeq) {
+                            if (artFinal != null) artFinal.recycle();
+                            return;
+                        }
+                        mCurrentArtUri = null;
+                        if (artFinal == null) {
+                            mFailedArtUri = uri;
+                            mNextArtTry = android.os.SystemClock.elapsedRealtime() + 30000L;
                             return;
                         }
                         mCachedArtUri = uri;
                         mCachedArtBmp = artFinal;
-                        mLastArt = artFinal;
                         mCard.setMedia(mLastTitle, mLastArtist, artFinal, isPlaying());
                     }
                 });
             }
-        }, "nowplaying-cover").start();
+        });
     }
 
     /** Downsampling decode of an already-open file descriptor. */
@@ -647,15 +769,16 @@ public class NowPlayingController implements MusicCardView.Callback {
         android.graphics.BitmapFactory.decodeFileDescriptor(fd, null, o);
         o.inJustDecodeBounds = false;
         o.inSampleSize = 1;
-        while ((o.outWidth * o.outHeight) >> (2 * o.inSampleSize) > 512 * 512) {
+        while (Math.max(o.outWidth, o.outHeight) / o.inSampleSize > COVER_EDGE) {
             o.inSampleSize *= 2;
         }
         return android.graphics.BitmapFactory.decodeFileDescriptor(fd, null, o);
     }
 
     /** Players publish http(s) cover links (NetEase etc.); fetch with limits. */
-    private Bitmap fetchHttpArt(String uri) throws Exception {
+    private Bitmap fetchHttpArt(String uri, int seq) throws Exception {
         java.net.HttpURLConnection c = null;
+        java.io.File tmp = null;
         try {
             c = (java.net.HttpURLConnection) new java.net.URL(uri).openConnection();
             c.setConnectTimeout(4000);
@@ -666,25 +789,22 @@ public class NowPlayingController implements MusicCardView.Callback {
             if (code < 200 || code >= 300) {
                 return null;
             }
-            java.io.InputStream in = c.getInputStream();
-            java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
-            byte[] chunk = new byte[8192];
-            int n;
-            while ((n = in.read(chunk)) > 0 && buf.size() < 8 * 1024 * 1024) {
-                buf.write(chunk, 0, n);
+            if (seq != mArtSeq) return null;
+            tmp = java.io.File.createTempFile("nowplaying-", ".cover", mContext.getCacheDir());
+            try (java.io.InputStream in = c.getInputStream();
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                byte[] chunk = new byte[8192];
+                int n, total = 0;
+                while (seq == mArtSeq && (n = in.read(chunk)) > 0) {
+                    if ((total += n) > 8 * 1024 * 1024) return null;
+                    out.write(chunk, 0, n);
+                }
             }
-            in.close();
-            byte[] data = buf.toByteArray();
-            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
-            o.inJustDecodeBounds = true;
-            android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o);
-            o.inJustDecodeBounds = false;
-            o.inSampleSize = 1;
-            while ((o.outWidth * o.outHeight) >> (2 * o.inSampleSize) > 512 * 512) {
-                o.inSampleSize *= 2;
+            try (java.io.FileInputStream file = new java.io.FileInputStream(tmp)) {
+                return seq == mArtSeq ? decodeFd(file.getFD()) : null;
             }
-            return android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, o);
         } finally {
+            if (tmp != null) tmp.delete();
             if (c != null) {
                 try {
                     c.disconnect();
@@ -694,35 +814,29 @@ public class NowPlayingController implements MusicCardView.Callback {
         }
     }
 
-    /** Lyric source: in-metadata lyrics first, then a same-name .lrc file. */
-    private void rebuildLyrics(MediaMetadata metadata, String title, String artist) {
-        java.util.List<LrcUtil.Line> lines = java.util.Collections.emptyList();
-        try {
-            if (metadata != null) {
-                String embedded = metadata.getString("android.metadata.lyrics");
-                if (embedded != null && !embedded.isEmpty()
-                        && embedded.contains("[")) {
-                    lines = LrcUtil.parse(embedded);
+    private void requestLyrics(MediaMetadata metadata) {
+        if (!mInteractive || !LyricsFloat.isShowing()) return;
+        String embedded = metadata == null ? null : metadata.getString("android.metadata.lyrics");
+        String netEaseId = metadata != null && mController != null
+                && "com.netease.xtc.cloudmusic".equals(mController.getPackageName())
+                ? metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) : null;
+        mLyricsLoader.request(mLastTitle, mLastArtist, embedded, netEaseId, new LyricsLoader.Callback() {
+            @Override
+            public void onLoaded(java.util.List<LrcUtil.Line> lines) {
+                mLyrics = lines;
+                updateLyricLine();
+                if (mInteractive && LyricsFloat.isShowing()) {
+                    mHandler.removeCallbacks(mLyricLineTask);
+                    mLyricLineTaskRunning = false;
+                    startLyricUpdates();
                 }
             }
-            if (lines.isEmpty()) {
-                String artistTitle = title;
-                if (artist != null && !artist.isEmpty() && title != null
-                        && !title.isEmpty()) {
-                    artistTitle = artist + " - " + title;
-                }
-                lines = LrcUtil.findForTitle(title, artistTitle);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "lyrics rebuild failed: " + t);
-        }
-        mLyrics = lines;
-        Log.i(TAG, "lyrics lines=" + lines.size() + " for " + title);
+        });
     }
 
     /** Pushes the current lyric line while the floating caption is visible. */
     private void updateLyricLine() {
-        if (!LyricsFloat.isShowing()) {
+        if (!mInteractive || !LyricsFloat.isShowing()) {
             return;
         }
         long position = 0L;
@@ -730,6 +844,12 @@ public class NowPlayingController implements MusicCardView.Callback {
             PlaybackState state = mController.getPlaybackState();
             if (state != null) {
                 position = state.getPosition();
+                if (position >= 0 && state.getState() == PlaybackState.STATE_PLAYING
+                        && state.getLastPositionUpdateTime() > 0) {
+                    long elapsed = android.os.SystemClock.elapsedRealtime()
+                            - state.getLastPositionUpdateTime();
+                    position += (long) (Math.max(0L, elapsed) * state.getPlaybackSpeed());
+                }
             }
         }
         String line = LrcUtil.currentLine(mLyrics, position);
@@ -776,16 +896,44 @@ public class NowPlayingController implements MusicCardView.Callback {
         // stale cache must never resurrect the card
         mLastTitle = "";
         mLastArtist = "";
-        mLastArt = null;
         mLyrics = java.util.Collections.emptyList();
+        mLyricsLoader.clear();
+        clearArtwork();
+        mCard.setMedia("", "", null, false);
+    }
+
+    private void clearArtwork() {
+        ++mArtSeq;
+        mCovers.getQueue().clear();
         mCachedArtUri = null;
         mCachedArtBmp = null;
         mCurrentArtUri = null;
         mFailedArtUri = null;
-        mCard.setMedia("", "", null, false);
     }
 
     // ------------------------------------------------------- card callbacks
+
+    boolean openPlayer() {
+        try {
+            android.app.PendingIntent activity = mNotifMode ? mNotifOpenPlayer
+                    : mController != null ? mController.getSessionActivity() : null;
+            if (activity != null) {
+                try {
+                    activity.send();
+                    return true;
+                } catch (android.app.PendingIntent.CanceledException ignored) { }
+            }
+            String player = mNotifMode && mNotifPlayPause != null ? mNotifPlayPause.getCreatorPackage()
+                    : mController != null ? mController.getPackageName() : mAudioOnlyPkg;
+            if (player == null) return false;
+            android.content.Intent intent = mContext.getPackageManager().getLaunchIntentForPackage(player);
+            if (intent == null) return false;
+            mContext.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
 
     @Override
     public void onPrevious() {
@@ -837,11 +985,14 @@ public class NowPlayingController implements MusicCardView.Callback {
     public void onLyrics() {
         LyricsFloat.toggle(mContext);
         if (LyricsFloat.isShowing()) {
-            if (!mLyricLineTaskRunning) {
-                mLyricLineTaskRunning = true;
-                mHandler.post(mLyricLineTask);
-            }
+            requestLyrics(mController == null ? null : mController.getMetadata());
+            startLyricUpdates();
             updateLyricLine();
+        } else {
+            mHandler.removeCallbacks(mLyricLineTask);
+            mLyricLineTaskRunning = false;
+            mLyricsLoader.close();
+            mLyrics = java.util.Collections.emptyList();
         }
     }
 }

@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.media.AudioManager;
+import android.util.Log;
 
 /**
  * Volume back-end of the pull-down slider.
@@ -50,7 +51,13 @@ public class VolumeController {
             return;
         }
         int clamped = Math.max(0, Math.min(getMax(), value));
-        mAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0);
+        try {
+            mAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0);
+        } catch (SecurityException e) {
+            Log.w("VolumeController", "Media volume change denied", e);
+        }
+        // Read back the applied value even when no change broadcast is sent.
+        refresh();
     }
 
     public void register(OnVolumeChangedListener listener) {
@@ -62,14 +69,14 @@ public class VolumeController {
                     if (VOLUME_CHANGED_ACTION.equals(intent.getAction())
                             && intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
                             == AudioManager.STREAM_MUSIC) {
-                        dispatch();
+                        refresh();
                     }
                 }
             };
             IntentFilter filter = new IntentFilter(VOLUME_CHANGED_ACTION);
             mContext.registerReceiver(mReceiver, filter);
         }
-        dispatch();
+        refresh();
     }
 
     public void unregister() {
@@ -83,7 +90,7 @@ public class VolumeController {
         mListener = null;
     }
 
-    private void dispatch() {
+    public void refresh() {
         if (mListener != null) {
             mListener.onVolumeChanged(getVolume(), getMax());
         }

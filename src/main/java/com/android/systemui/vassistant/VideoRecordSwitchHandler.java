@@ -1,6 +1,7 @@
 package com.android.systemui.vassistant;
 
 import android.content.Context;
+import android.os.Build;
 import android.util.Log;
 
 import com.android.systemui.screenrecord.RecordingService;
@@ -28,8 +29,8 @@ public final class VideoRecordSwitchHandler implements SwitchControlHelper.Switc
 
     @Override
     public boolean isEnabled() {
-        // No cloud / vendor feature switch: screen recording is always available.
-        return true;
+        // The exported directive service cannot authenticate the sender on W5.
+        return Build.VERSION.SDK_INT < 30;
     }
 
     @Override

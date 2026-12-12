@@ -6,491 +6,351 @@ import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
-import android.provider.Settings;
+import android.util.AttributeSet;
 import android.util.Log;
-import android.util.TypedValue;
-import android.view.Gravity;
+import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewParent;
-import android.view.Window;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
+import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.android.systemui.R;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.lang.ref.WeakReference;
 
-/**
- * Screen flashlight ("屏幕手电") - the API 27 flashlight implementation.
- *
- * On Android 8.1 the vendor does NOT call {@code CameraManager.setTorchMode}
- * (that path is only selected on API 30+); the flashlight is a full screen
- * white page whose backlight is driven to maximum. This activity is that page:
- *
- *  - full screen, {@code FLAG_KEEP_SCREEN_ON | FLAG_SHOW_WHEN_LOCKED};
- *  - window brightness animated 100 -> 255 over 2 s (the exact range of the
- *    original implementation), applied both to the window attribute (smooth,
- *    no permission needed) and to {@code Settings.System.SCREEN_BRIGHTNESS}
- *    (persisted; the original value is restored on pause/destroy);
- *  - "照明模式" (steady white) and "闪烁模式" (white blinking) pages, switched by
- *    a horizontal swipe (the original used a vendor ViewPager, which is not
- *    available to a framework-only rebuild, so the two pages are rendered by the
- *    same full screen light view);
- *  - a tap toggles the overlay tips, 180 s auto-exit, exit on pause.
- *
- * Original APK logic: {@code flashlight.FlashLightActivity} (570 lines,
- * vendor ViewPager + vendor MVP base + RxJava timers). Reimplemented with
- * framework-only widgets and Handler timers; the vendor guide dialog / Lottie
- * animation (API 30 only) is intentionally not rebuilt.
- *
- * Also the public entry point used by the assistant directive and by the
- * flashlight/SOS dialog: {@link #requestOn(Context)}, {@link #requestOff()},
- * {@link #toggle(Context)} and {@link #isOn()}.
- */
+/** The vendor legacy flashlight: the display is the light source. */
 public class FlashLightActivity extends Activity {
-
     private static final String TAG = "FlashLightActivity";
-
-    /** Original intent action constant (kept for parity with external callers). */
     public static final String ACTION_FLASH_LIGHT = "android.settings.FLASH_LIGHT";
+    private static final int LIGHTING = 0;
+    private static final int BLINKING = 1;
+    private static final int PAGE_MARGIN_PX = 25;
+    private static final long SETTLE_MS = 2000L;
+    private static final long TAP_HINT_MS = 1000L;
+    private static final long HINT_FADE_MS = 300L;
+    private static final long FIRST_DARKEN_MS = 130L;
+    private static final long BLINK_FADE_MS = 100L;
+    private static final long BRIGHT_PAUSE_MS = 30L;
+    private static final long DARK_PAUSE_MS = 130L;
+    private static final int DEFAULT_EXIT_SECONDS = 180;
 
-    private static final long BRIGHTNESS_ANIMATION_MS = 2000L;
-    private static final float BRIGHTNESS_RANGE_START = 100f;
-    private static final float BRIGHTNESS_RANGE_END = 255f;
-    private static final int MAX_BRIGHTNESS = 255;
-    private static final long AUTO_EXIT_MS = 180_000L;
-    private static final long BRIGHTNESS_WRITE_INTERVAL_MS = 200L;
-    private static final long FLASH_HALF_PERIOD_MS = 130L;
-    private static final int TOUCH_SLOP_DP = 12;
-    private static final int MODE_ILLUMINATE = 0;
-    private static final int MODE_FLASH = 1;
-    /** Gesture guide, per page (user spec: swipe left = flash, right = exit). */
-    private static final String HINT_ILLUMINATE =
-            "左滑进入闪光 · 右滑直接退出 · 轻触隐藏提示 · 180 秒后自动关闭";
-    private static final String HINT_FLASH =
-            "右滑返回照明 · 轻触隐藏提示 · 180 秒后自动关闭";
-
+    private static final PathInterpolator FAST_OUT_LINEAR_IN =
+            new PathInterpolator(0.4f, 0f, 1f, 1f);
+    private static final PathInterpolator LINEAR_OUT_SLOW_IN =
+            new PathInterpolator(0f, 0f, 0.2f, 1f);
     private static WeakReference<FlashLightActivity> sInstance;
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mExit = this::finish;
+    private final Runnable mHideHints = () -> setHintsVisible(false, true);
+    private final Runnable mStartBlink = () -> animateBlink(0f, FIRST_DARKEN_MS, 0L);
 
-    private FrameLayout mRoot;
-    private View mLightPanel;
-    private LinearLayout mTipGroup;
-    private TextView mTitle;
-    private TextView mHint;
-    private ImageView mLightDot;
-    private ImageView mFlashDot;
-
-    private ValueAnimator mBrightnessAnimator;
-    private ValueAnimator mFlashAnimator;
-
-    private WindowManager.LayoutParams mWindowParams;
-    private float mOriginalWindowBrightness = -1f;
-    private int mOriginalSystemBrightness = -1;
-    private long mLastSystemBrightnessWrite;
-    private int mMode = MODE_ILLUMINATE;
-    private boolean mUiVisible = true;
-
-    private float mDownX;
-    private boolean mTouchMoved;
-    private int mTouchSlopPx;
-    private float mDownY;
-
-    private final Runnable mAutoExitTask = new Runnable() {
-        @Override
-        public void run() {
-            Log.d(TAG, "auto exit after " + AUTO_EXIT_MS + " ms");
-            finish();
-        }
-    };
-
-    // ---------------------------------------------------------------- lifecycle
+    private View mLightingHint;
+    private View mBlinkingHint;
+    private ImageView mLightingDot;
+    private ImageView mBlinkingDot;
+    private View mBlinkSurface;
+    private ValueAnimator mBrightness;
+    private ValueAnimator mBlink;
+    private int mPage = LIGHTING;
+    private boolean mStopped;
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        Window window = getWindow();
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                 | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
-        try {
-            setShowWhenLocked(true);
-        } catch (Throwable t) {
-            Log.w(TAG, "setShowWhenLocked unavailable", t);
-        }
-        sInstance = new WeakReference<>(this);
-        mTouchSlopPx = (int) (TOUCH_SLOP_DP * getResources().getDisplayMetrics().density);
 
-        buildUi();
-        captureOriginalBrightness();
-        startBrightnessAnimation();
-        applyMode(MODE_ILLUMINATE);
+        // The replacement dex has no XTC ViewPager dependency. Everything else
+        // in the two vendor layouts is inflated from the original resources.
+        LayoutInflater inflater = getLayoutInflater().cloneInContext(this);
+        inflater.setFactory((name, context, attrs) ->
+                "com.android.common.library.widget.viewpager.ViewPager".equals(name)
+                        ? new FlashlightPager(context, attrs) : null);
+        FrameLayout root = (FrameLayout) inflater.inflate(R.layout.activity_flash_light, null);
+        root.setBackgroundColor(Color.BLACK);
+        FlashlightPager pager = root.findViewById(R.id.vp_flash_light);
+        mLightingDot = root.findViewById(R.id.iv_select_light_mode);
+        mBlinkingDot = root.findViewById(R.id.iv_select_flash_mode);
+        View lighting = inflatePage(inflater, pager, R.string.string_light_title);
+        View blinking = inflatePage(inflater, pager, R.string.string_flash_title);
+        mLightingHint = lighting.findViewById(R.id.ll_tip);
+        mBlinkingHint = blinking.findViewById(R.id.ll_tip);
+        mBlinkSurface = blinking.findViewById(R.id.v_back);
+        int width = getResources().getDimensionPixelSize(R.dimen.dp_160);
+        int height = getResources().getDimensionPixelSize(R.dimen.dp_180);
+        pager.setPages(lighting, blinking, width, height);
+
+        setContentView(root);
+        sInstance = new WeakReference<>(this);
         FlashlightStatus.setIlluminated(true);
-        mHandler.postDelayed(mAutoExitTask, AUTO_EXIT_MS);
-        Log.d(TAG, "screen flashlight on");
+        showPage(LIGHTING);
+        mHandler.postDelayed(mExit, getExitSeconds() * 1000L);
+        Log.d(TAG, "legacy screen flashlight on");
+    }
+
+    private View inflatePage(LayoutInflater inflater, FlashlightPager pager, int title) {
+        View page = inflater.inflate(R.layout.item_flash_light, pager, false);
+        page.setBackgroundColor(Color.BLACK);
+        ((TextView) page.findViewById(R.id.tv_title)).setText(title);
+        return page;
+    }
+
+    private int getExitSeconds() {
+        Uri uri = Uri.parse("content://com.xtc.moduledata/query");
+        try (Cursor cursor = getContentResolver().query(uri, null, "module=2726", null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int column = cursor.getColumnIndex("extra");
+                if (column >= 0 && !cursor.isNull(column)) {
+                    int seconds = new JSONObject(cursor.getString(column))
+                            .optInt("exitTime", DEFAULT_EXIT_SECONDS);
+                    return seconds > 0 ? seconds : DEFAULT_EXIT_SECONDS;
+                }
+            }
+        } catch (RuntimeException | JSONException e) {
+            Log.d(TAG, "Using default flashlight timeout", e);
+        }
+        return DEFAULT_EXIT_SECONDS;
+    }
+
+    private void showPage(int page) {
+        mPage = page;
+        mLightingDot.setImageResource(page == LIGHTING
+                ? R.drawable.ic_point_select : R.drawable.ic_point_unselect);
+        mBlinkingDot.setImageResource(page == BLINKING
+                ? R.drawable.ic_point_select : R.drawable.ic_point_unselect);
+        pauseBlink();
+        rampBrightness();
+        settle(SETTLE_MS);
+        Log.d(TAG, "screen flashlight mode=" + page);
+    }
+
+    private void rampBrightness() {
+        if (mBrightness != null) {
+            mBrightness.cancel();
+        }
+        mBrightness = ValueAnimator.ofFloat(0f, 1f);
+        mBrightness.setDuration(SETTLE_MS);
+        mBrightness.addUpdateListener(animation -> {
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            params.screenBrightness = (int) (100f + 155f * animation.getAnimatedFraction())
+                    / 255f;
+            getWindow().setAttributes(params);
+        });
+        mBrightness.start();
+    }
+
+    private void setHintsVisible(boolean show, boolean animate) {
+        setHintVisible(mLightingHint, show, animate);
+        setHintVisible(mBlinkingHint, show, animate);
+        setHintVisible(mLightingDot, show, animate);
+        setHintVisible(mBlinkingDot, show, animate);
+    }
+
+    private void setHintVisible(View view, boolean show, boolean animate) {
+        view.animate().cancel();
+        if (show && view.getVisibility() != View.VISIBLE) {
+            view.setAlpha(0f);
+            view.setVisibility(View.VISIBLE);
+        }
+        if (!animate) {
+            view.setAlpha(show ? 1f : 0f);
+            view.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
+        } else {
+            view.animate().alpha(show ? 1f : 0f).setDuration(HINT_FADE_MS)
+                    .setInterpolator(show ? FAST_OUT_LINEAR_IN : LINEAR_OUT_SLOW_IN)
+                    .withEndAction(() -> {
+                        if (!show) {
+                            view.setVisibility(View.INVISIBLE);
+                        }
+                    }).start();
+        }
+    }
+
+    private void settle(long hintDelay) {
+        mHandler.removeCallbacks(mHideHints);
+        mHandler.postDelayed(mHideHints, hintDelay);
+        if (mPage == BLINKING) {
+            mHandler.postDelayed(mStartBlink, SETTLE_MS);
+        }
+    }
+
+    private void pauseBlink() {
+        mHandler.removeCallbacks(mStartBlink);
+        if (mBlink != null) {
+            mBlink.removeAllListeners();
+            mBlink.cancel();
+            mBlink = null;
+        }
+        mBlinkSurface.setAlpha(1f);
+    }
+
+    private void animateBlink(float target, long duration, long delay) {
+        if (mStopped || mPage != BLINKING) {
+            return;
+        }
+        ValueAnimator pulse = ValueAnimator.ofFloat(mBlinkSurface.getAlpha(), target);
+        pulse.setDuration(duration);
+        pulse.setStartDelay(delay);
+        pulse.setInterpolator(FAST_OUT_LINEAR_IN);
+        pulse.addUpdateListener(animation ->
+                mBlinkSurface.setAlpha((Float) animation.getAnimatedValue()));
+        pulse.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (mBlink != pulse || mStopped) {
+                    return;
+                }
+                animateBlink(1f - target, BLINK_FADE_MS,
+                        target == 0f ? DARK_PAUSE_MS : BRIGHT_PAUSE_MS);
+            }
+        });
+        mBlink = pulse;
+        pulse.start();
     }
 
     @Override
     protected void onPause() {
         super.onPause();
-        Log.d(TAG, "onPause: restoring brightness and finishing");
-        stopAnimations();
-        restoreBrightness();
+        mStopped = true;
+        mHandler.removeCallbacksAndMessages(null);
+        if (mBrightness != null) {
+            mBrightness.cancel();
+        }
+        pauseBlink();
         finish();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        mHandler.removeCallbacksAndMessages(null);
-        stopAnimations();
-        restoreBrightness();
-        FlashlightStatus.setIlluminated(false);
-        FlashLightActivity current = sInstance == null ? null : sInstance.get();
-        if (current == this) {
+        if (sInstance != null && sInstance.get() == this) {
             sInstance = null;
+            FlashlightStatus.setIlluminated(false);
         }
-        Log.d(TAG, "screen flashlight off");
+        Log.d(TAG, "legacy screen flashlight off");
     }
 
-    // -------------------------------------------------------------------- UI
-
-    private void buildUi() {
-        mRoot = new FrameLayout(this);
-        mRoot.setBackgroundColor(Color.BLACK);
-
-        mLightPanel = new View(this);
-        mLightPanel.setBackgroundColor(Color.WHITE);
-        mRoot.addView(mLightPanel, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
-
-        mTipGroup = new LinearLayout(this);
-        mTipGroup.setOrientation(LinearLayout.VERTICAL);
-        mTipGroup.setGravity(Gravity.CENTER_HORIZONTAL);
-        int padding = dp(16);
-        mTipGroup.setPadding(padding, padding, padding, padding);
-
-        mTitle = new TextView(this);
-        mTitle.setText(R.string.string_light_title);
-        mTitle.setTextColor(Color.BLACK);
-        mTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
-        mTitle.setGravity(Gravity.CENTER_HORIZONTAL);
-        mTipGroup.addView(mTitle);
-
-        mHint = new TextView(this);
-        mHint.setText(HINT_ILLUMINATE);
-        mHint.setTextColor(0x99000000);
-        mHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        mHint.setGravity(Gravity.CENTER_HORIZONTAL);
-        mTipGroup.addView(mHint);
-
-        FrameLayout.LayoutParams tipParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        tipParams.topMargin = dp(28);
-        mRoot.addView(mTipGroup, tipParams);
-
-        LinearLayout dots = new LinearLayout(this);
-        dots.setOrientation(LinearLayout.HORIZONTAL);
-        dots.setGravity(Gravity.CENTER);
-        int dotSize = dp(6);
-        int dotMargin = dp(4);
-        mLightDot = new ImageView(this);
-        mLightDot.setImageResource(R.drawable.ic_point_selects);
-        LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dotSize, dotSize);
-        dotParams.setMarginEnd(dotMargin);
-        dots.addView(mLightDot, dotParams);
-        mFlashDot = new ImageView(this);
-        mFlashDot.setImageResource(R.drawable.ic_point_unselects);
-        dots.addView(mFlashDot, new LinearLayout.LayoutParams(dotSize, dotSize));
-        FrameLayout.LayoutParams dotsParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        dotsParams.bottomMargin = dp(18);
-        mRoot.addView(dots, dotsParams);
-        // tappable page dots: reliable mode switch that cannot be eaten by the
-        // system's edge-swipe back gesture
-        mLightDot.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                applyMode(MODE_ILLUMINATE);
-            }
-        });
-        mFlashDot.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                applyMode(MODE_FLASH);
-            }
-        });
-        mLightDot.setPadding(dp(4), dp(4), dp(4), dp(4));
-        mFlashDot.setPadding(dp(4), dp(4), dp(4), dp(4));
-
-        // Gesture map (user spec): page 1 = illuminate, swipe LEFT goes to the
-        // flash page, swipe RIGHT exits directly. Page 2 = flash, swipe RIGHT
-        // returns to illuminate. All horizontal drags are claimed via
-        // requestDisallowInterceptTouchEvent so the ROM's SwipeDismissLayout
-        // cannot eat them; the exit drag finishes the activity itself.
-        mRoot.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View view, MotionEvent event) {
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        mDownX = event.getRawX();
-                        mDownY = event.getRawY();
-                        mTouchMoved = false;
-                        ViewParent vp = view.getParent();
-                        if (vp != null) {
-                            vp.requestDisallowInterceptTouchEvent(true);
-                        }
-                        showUiTemporarily();
-                        return true;
-                    case MotionEvent.ACTION_MOVE: {
-                        float adx = Math.abs(event.getRawX() - mDownX);
-                        float dy = Math.abs(event.getRawY() - mDownY);
-                        if (adx > mTouchSlopPx && adx > dy) {
-                            mTouchMoved = true;
-                        }
-                        return true;
-                    }
-                    case MotionEvent.ACTION_UP:
-                        if (mTouchMoved) {
-                            float deltaX = event.getRawX() - mDownX;
-                            if (mMode == MODE_ILLUMINATE) {
-                                if (deltaX < 0) {
-                                    applyMode(MODE_FLASH);
-                                } else {
-                                    finish(); // swipe right exits directly
-                                }
-                            } else if (deltaX > 0) {
-                                applyMode(MODE_ILLUMINATE);
-                            }
-                        } else {
-                            toggleUi();
-                        }
-                        return true;
-                    default:
-                        return false;
-                }
-            }
-        });
-        setContentView(mRoot);
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private void applyMode(int mode) {
-        mMode = mode;
-        stopFlashAnimation();
-        mLightPanel.setAlpha(1f);
-        mLightPanel.setBackgroundColor(Color.WHITE);
-        if (mode == MODE_FLASH) {
-            mTitle.setText(R.string.string_flash_title);
-            mHint.setText(HINT_FLASH);
-            startFlashAnimation();
-        } else {
-            mTitle.setText(R.string.string_light_title);
-            mHint.setText(HINT_ILLUMINATE);
-        }
-        mLightDot.setImageResource(mode == MODE_ILLUMINATE
-                ? R.drawable.ic_point_selects : R.drawable.ic_point_unselects);
-        mFlashDot.setImageResource(mode == MODE_FLASH
-                ? R.drawable.ic_point_selects : R.drawable.ic_point_unselects);
-    }
-
-    private void startFlashAnimation() {
-        stopFlashAnimation();
-        mFlashAnimator = ValueAnimator.ofFloat(1f, 0f);
-        mFlashAnimator.setDuration(FLASH_HALF_PERIOD_MS);
-        mFlashAnimator.setRepeatMode(ValueAnimator.REVERSE);
-        mFlashAnimator.setRepeatCount(ValueAnimator.INFINITE);
-        mFlashAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator animation) {
-                Object value = animation.getAnimatedValue();
-                if (value instanceof Float) {
-                    mLightPanel.setAlpha((Float) value);
-                }
-            }
-        });
-        mFlashAnimator.start();
-    }
-
-    private void stopFlashAnimation() {
-        if (mFlashAnimator != null) {
-            mFlashAnimator.cancel();
-            mFlashAnimator = null;
-        }
-    }
-
-    private void toggleUi() {
-        mUiVisible = !mUiVisible;
-        mTipGroup.animate().alpha(mUiVisible ? 1f : 0f).setDuration(200L).start();
-    }
-
-    private void showUiTemporarily() {
-        if (!mUiVisible) {
-            mUiVisible = true;
-            mTipGroup.animate().alpha(1f).setDuration(200L).start();
-        }
-    }
-
-    // ------------------------------------------------------------- brightness
-
-    private void captureOriginalBrightness() {
-        mWindowParams = getWindow().getAttributes();
-        mOriginalWindowBrightness = mWindowParams.screenBrightness;
-        try {
-            mOriginalSystemBrightness = Settings.System.getInt(getContentResolver(),
-                    Settings.System.SCREEN_BRIGHTNESS, -1);
-        } catch (Throwable t) {
-            Log.w(TAG, "unable to read system brightness", t);
-            mOriginalSystemBrightness = -1;
-        }
-    }
-
-    private void startBrightnessAnimation() {
-        stopBrightnessAnimation();
-        mBrightnessAnimator = ValueAnimator.ofFloat(0f, 1f).setDuration(BRIGHTNESS_ANIMATION_MS);
-        mBrightnessAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator animation) {
-                float fraction = animation.getAnimatedFraction();
-                int level = (int) (BRIGHTNESS_RANGE_START
-                        + fraction * (BRIGHTNESS_RANGE_END - BRIGHTNESS_RANGE_START));
-                applyWindowBrightness(level / (float) MAX_BRIGHTNESS);
-                maybeWriteSystemBrightness(level);
-            }
-        });
-        mBrightnessAnimator.addListener(new AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(Animator animation) {
-                applyWindowBrightness(1f);
-                writeSystemBrightness(MAX_BRIGHTNESS);
-            }
-        });
-        mBrightnessAnimator.start();
-    }
-
-    private void stopBrightnessAnimation() {
-        if (mBrightnessAnimator != null) {
-            mBrightnessAnimator.cancel();
-            mBrightnessAnimator = null;
-        }
-    }
-
-    private void stopAnimations() {
-        stopBrightnessAnimation();
-        stopFlashAnimation();
-    }
-
-    private void applyWindowBrightness(float brightness) {
-        if (mWindowParams == null) {
-            return;
-        }
-        mWindowParams.screenBrightness = Math.max(0.01f, Math.min(1f, brightness));
-        try {
-            getWindow().setAttributes(mWindowParams);
-        } catch (Throwable t) {
-            Log.w(TAG, "applyWindowBrightness failed", t);
-        }
-    }
-
-    private void maybeWriteSystemBrightness(int level) {
-        long now = SystemClock.uptimeMillis();
-        if (now - mLastSystemBrightnessWrite < BRIGHTNESS_WRITE_INTERVAL_MS) {
-            return;
-        }
-        mLastSystemBrightnessWrite = now;
-        writeSystemBrightness(level);
-    }
-
-    private void writeSystemBrightness(int level) {
-        int value = Math.max(1, Math.min(MAX_BRIGHTNESS, level));
-        try {
-            Settings.System.putInt(getContentResolver(),
-                    Settings.System.SCREEN_BRIGHTNESS, value);
-        } catch (Throwable t) {
-            // WRITE_SETTINGS may be denied in a non-platform build; the window
-            // attribute above already produces the visible effect.
-            Log.w(TAG, "unable to persist system brightness", t);
-        }
-    }
-
-    private void restoreBrightness() {
-        if (mWindowParams != null) {
-            mWindowParams.screenBrightness = mOriginalWindowBrightness;
-            try {
-                getWindow().setAttributes(mWindowParams);
-            } catch (Throwable t) {
-                Log.w(TAG, "restore window brightness failed", t);
-            }
-        }
-        if (mOriginalSystemBrightness >= 0) {
-            try {
-                Settings.System.putInt(getContentResolver(),
-                        Settings.System.SCREEN_BRIGHTNESS, mOriginalSystemBrightness);
-            } catch (Throwable t) {
-                Log.w(TAG, "restore system brightness failed", t);
-            }
-        }
-    }
-
-    // --------------------------------------------------------------- static API
-
-    /** True when the screen flashlight activity is showing. */
     public static boolean isOn() {
-        return FlashlightStatus.isIlluminated();
+        return FlashlightStatus.isOn();
     }
 
-    /** Opens the screen flashlight (no-op when already on). */
     public static void requestOn(Context context) {
-        if (context == null || FlashlightStatus.isIlluminated()) {
+        if (context == null || isOn()) {
+            return;
+        }
+        if (FlashlightTorchController.shouldUseTorch(context)) {
+            if (FlashlightTorchController.getInstance(context).setTorchEnabled(true)) {
+                FlashlightStatus.setTorch(true);
+            } else {
+                Toast.makeText(context, R.string.no_flashlight_when_use_camera,
+                        Toast.LENGTH_SHORT).show();
+            }
             return;
         }
         try {
             Intent intent = new Intent(context, FlashLightActivity.class);
             intent.setAction(ACTION_FLASH_LIGHT);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
-        } catch (Throwable t) {
-            Log.e(TAG, "requestOn: unable to start activity", t);
+        } catch (RuntimeException e) {
+            Log.e(TAG, "Unable to open screen flashlight", e);
         }
     }
 
-    /** Closes the screen flashlight and clears the shared state. */
     public static void requestOff() {
         FlashLightActivity current = sInstance == null ? null : sInstance.get();
-        FlashlightStatus.setIlluminated(false);
         if (current != null) {
-            try {
-                current.finish();
-            } catch (Throwable t) {
-                Log.w(TAG, "requestOff: unable to finish activity", t);
-            }
+            current.finish();
         }
+        if (FlashLightSOSDialog.isShowing()) {
+            FlashLightSOSDialog.requestClose();
+        }
+        FlashlightTorchController.turnOffIfOn();
+        FlashlightStatus.setTorch(false);
     }
 
-    /** Starts the screen flashlight when off, closes it when on. */
     public static void toggle(Context context) {
-        if (FlashlightStatus.isIlluminated()) {
+        if (isOn()) {
             requestOff();
         } else {
             requestOn(context);
+        }
+    }
+
+    private final class FlashlightPager extends HorizontalScrollView {
+        private final int mTouchSlop;
+        private int mPageStride;
+        private float mDownX;
+        private float mDownY;
+
+        FlashlightPager(Context context, AttributeSet attrs) {
+            super(context, attrs);
+            mTouchSlop = ViewConfiguration.get(context).getScaledPagingTouchSlop();
+            setHorizontalScrollBarEnabled(false);
+            setOverScrollMode(OVER_SCROLL_NEVER);
+        }
+
+        void setPages(View lighting, View blinking, int width, int height) {
+            mPageStride = width + PAGE_MARGIN_PX;
+            LinearLayout pages = new LinearLayout(getContext());
+            pages.setOrientation(LinearLayout.HORIZONTAL);
+            pages.setBackgroundColor(Color.BLACK);
+            LinearLayout.LayoutParams first = new LinearLayout.LayoutParams(width, height);
+            first.rightMargin = PAGE_MARGIN_PX;
+            pages.addView(lighting, first);
+            pages.addView(blinking, new LinearLayout.LayoutParams(width, height));
+            addView(pages, new FrameLayout.LayoutParams(mPageStride + width, height));
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    mDownX = event.getX();
+                    mDownY = event.getY();
+                    mHandler.removeCallbacks(mHideHints);
+                    pauseBlink();
+                    setHintsVisible(true, true);
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    MotionEvent cancel = MotionEvent.obtain(event);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    super.onTouchEvent(cancel);
+                    cancel.recycle();
+                    float dx = event.getX() - mDownX;
+                    float dy = event.getY() - mDownY;
+                    boolean swipe = event.getActionMasked() == MotionEvent.ACTION_UP
+                            && Math.abs(dx) > mTouchSlop && Math.abs(dx) > Math.abs(dy);
+                    int page = swipe ? (dx < 0 ? BLINKING : LIGHTING) : mPage;
+                    smoothScrollTo(page * mPageStride, 0);
+                    if (page != mPage) {
+                        showPage(page);
+                    } else {
+                        settle(swipe ? SETTLE_MS : TAP_HINT_MS);
+                    }
+                    return true;
+                default:
+                    break;
+            }
+            return super.onTouchEvent(event);
         }
     }
 }

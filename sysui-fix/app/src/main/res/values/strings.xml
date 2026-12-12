@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="module_name">sysui修复</string>
+    <string name="module_description">SystemUI 修复：PMS 签名绕过 + KeySet NPE 守卫（取代 services.jar 修补，by hszlk）</string>
+</resources>

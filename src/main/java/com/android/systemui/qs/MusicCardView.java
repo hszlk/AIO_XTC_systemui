@@ -4,13 +4,13 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.os.SystemClock;
 import android.text.TextPaint;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
@@ -36,7 +36,7 @@ import android.view.View;
  * drawn shapes (no bitmaps / no View hierarchy), marquee scrolls only while the
  * panel is expanded.
  */
-public class MusicCardView extends View {
+public class MusicCardView extends View implements LiquidGlass.Host {
 
     public interface Callback {
         void onPrevious();
@@ -61,7 +61,8 @@ public class MusicCardView extends View {
     private float mRecordCx;
     private float mRecordCy;
     private float mRecordR;
-    private final android.graphics.RectF mLyricsRect = new android.graphics.RectF();
+    private final RectF mLyricsRect = new RectF();
+    private final RectF mLyricsTouchRect = new RectF();
     private final Rect mArtClip = new Rect();
     private final RectF mPrevRect = new RectF();
     private final RectF mNextRect = new RectF();
@@ -75,13 +76,36 @@ public class MusicCardView extends View {
     private String mArtist = "";
     private boolean mPlaying;
     private boolean mHasMedia;
+    private boolean mEditing;
     private boolean mActive;
+    private boolean mAnimationPaused;
     private Callback mCallback;
+    private final int mTouchSlop;
+    private float mTapX, mTapY;
+    private RectF mTapTarget;
 
-    private float mCardRadius;
+    private final LiquidGlass.Surface mGlass = new LiquidGlass.Surface(this, LiquidGlass.Kind.BOARD);
+
+    @Override
+    public LiquidGlass.Surface getGlassSurface() {
+        return mGlass;
+    }
     private float mArtSize;
     private float mScroll;
     private long mLastFrameTime;
+    private float mTitleWidth;
+    private float mRotation;
+    private final Rect mVisibleRect = new Rect();
+    private final Runnable mAnimationFrame = new Runnable() {
+        @Override
+        public void run() {
+            if (shouldAnimate()) {
+                invalidate();
+            } else {
+                mLastFrameTime = 0L;
+            }
+        }
+    };
 
     public MusicCardView(Context context) {
         this(context, null);
@@ -89,6 +113,7 @@ public class MusicCardView extends View {
 
     public MusicCardView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        mTouchSlop = android.view.ViewConfiguration.get(context).getScaledTouchSlop();
         mCardPaint.setColor(0x26FFFFFF);
         mButtonPaint.setColor(0xFF333333);
         mButtonPaint.setStyle(Paint.Style.STROKE);
@@ -108,8 +133,18 @@ public class MusicCardView extends View {
 
     /** Pushes the current media state; pass null artwork when unavailable. */
     public void setMedia(String title, String artist, Bitmap art, boolean playing) {
-        mTitle = title == null ? "" : title;
-        mArtist = artist == null ? "" : artist;
+        String nextTitle = title == null ? "" : title;
+        String nextArtist = artist == null ? "" : artist;
+        if (mTitle.equals(nextTitle) && mArtist.equals(nextArtist)
+                && mArt == art && mPlaying == playing) {
+            return;
+        }
+        if (!mTitle.equals(nextTitle)) {
+            mScroll = 0f;
+            mTitleWidth = mTitlePaint.measureText(nextTitle);
+        }
+        mTitle = nextTitle;
+        mArtist = nextArtist;
         mPlaying = playing;
         mHasMedia = !mTitle.isEmpty() || art != null;
         if (mArt != art) {
@@ -118,21 +153,74 @@ public class MusicCardView extends View {
             if (art != null) {
                 mArtShader = new BitmapShader(art, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
             }
+            updateArtMatrix();
         }
-        mScroll = 0f;
-        setVisibility(mHasMedia ? View.VISIBLE : View.GONE);
+        updateVisibility();
         invalidate();
+        updateAnimation();
+    }
+
+    void setEditing(boolean editing) {
+        if (mEditing == editing) {
+            return;
+        }
+        mEditing = editing;
+        updateVisibility();
+        invalidate();
+        updateAnimation();
+    }
+
+    private void updateVisibility() {
+        setVisibility(mHasMedia || mEditing ? View.VISIBLE : View.GONE);
     }
 
     /** Marquee animation is only run while the panel is open. */
     public void setActive(boolean active) {
-        mActive = active;
-        if (active) {
-            mLastFrameTime = 0;
-            postInvalidateOnAnimation();
-        } else {
-            mScroll = 0f;
+        if (mActive == active) {
+            return;
         }
+        mActive = active;
+        if (!active) {
+            mScroll = 0f;
+            mArt = null;
+            mArtShader = null;
+            mArtPaint.setShader(null);
+        }
+        updateAnimation();
+    }
+
+    public void setAnimationPaused(boolean paused) {
+        if (mAnimationPaused != paused) {
+            mAnimationPaused = paused;
+            updateAnimation();
+        }
+    }
+
+    private boolean shouldAnimate() {
+        return mActive && !mAnimationPaused && !mEditing && mHasMedia
+                && (mPlaying || needsScroll()) && isAttachedToWindow()
+                && getWindowVisibility() == VISIBLE && isShown()
+                && getLocalVisibleRect(mVisibleRect);
+    }
+
+    private void updateAnimation() {
+        removeCallbacks(mAnimationFrame);
+        mLastFrameTime = 0L;
+        if (shouldAnimate()) {
+            postOnAnimation(mAnimationFrame);
+        }
+    }
+
+    private void updateArtMatrix() {
+        if (mArtShader == null || mArt == null || mArt.isRecycled()) {
+            return;
+        }
+        float scale = Math.max(mArtSize / mArt.getWidth(), mArtSize / mArt.getHeight());
+        mShaderMatrix.setScale(scale, scale);
+        mShaderMatrix.postTranslate(
+                mArtRect.left + (mArtSize - mArt.getWidth() * scale) * 0.5f,
+                mArtRect.top + (mArtSize - mArt.getHeight() * scale) * 0.5f);
+        mArtShader.setLocalMatrix(mShaderMatrix);
     }
 
     @Override
@@ -140,8 +228,8 @@ public class MusicCardView extends View {
         super.onSizeChanged(w, h, oldw, oldh);
         // vinyl centred; prev/next vertically centred on the flanks;
         // title bottom-left, artist bottom-right (user layout)
-        mCardRadius = Math.min(w, h) * 0.12f;
         mCardRect.set(0f, 0f, w, h);
+        mGlass.setBounds(mCardRect, Math.min(w, h) * 0.12f);
         float pad = h * 0.06f;
         float recordD = h - pad * 2f;
         float recordR = recordD * 0.5f;
@@ -166,10 +254,13 @@ public class MusicCardView extends View {
         float nextCx = w - flankCx;
         mNextRect.set(nextCx - sideBtn * 0.5f, recordCy - sideBtn * 0.5f,
                 nextCx + sideBtn * 0.5f, recordCy + sideBtn * 0.5f);
-        // lyrics toggle: small pill at the top-right corner
-        float lyr = h * 0.13f;
-        mLyricsRect.set(w - pad * 0.6f - lyr, pad * 0.35f,
-                w - pad * 0.6f, pad * 0.35f + lyr);
+        float density = getResources().getDisplayMetrics().density;
+        float lyricRight = w - pad * 0.6f;
+        float lyricTop = pad * 0.35f;
+        mLyricsRect.set(lyricRight - Math.min(32f * density, w * 0.28f), lyricTop,
+                lyricRight, Math.min(lyricTop + 24f * density, mNextRect.top));
+        mLyricsTouchRect.set(Math.min(mLyricsRect.left, w - Math.min(44f * density, w * 0.4f)),
+                0f, w, Math.max(mLyricsRect.bottom, Math.min(44f * density, mNextRect.top)));
         // bottom corners: title left, artist right
         float textBottom = h - pad * 0.7f;
         mTitleClip.set((int) (pad * 0.6f), (int) (h * 0.80f),
@@ -177,6 +268,9 @@ public class MusicCardView extends View {
         mTitlePaint.setTextSize(h * 0.085f);
         mArtistPaint.setTextSize(h * 0.075f);
         mButtonPaint.setStrokeWidth(Math.max(1.5f, h * 0.016f));
+        mTitleWidth = mTitlePaint.measureText(mTitle);
+        updateArtMatrix();
+        updateAnimation();
     }
 
     @Override
@@ -185,16 +279,30 @@ public class MusicCardView extends View {
         if (mCardRect.isEmpty()) {
             return;
         }
-        PillBackground.drawBoard(canvas, mCardRect, mCardRadius);
-        drawLyricsButton(canvas);
+        boolean animate = shouldAnimate();
+        long now = SystemClock.uptimeMillis();
+        if (animate && mLastFrameTime != 0L) {
+            float dt = Math.min(100L, now - mLastFrameTime) / 1000f;
+            if (mPlaying) {
+                mRotation = (mRotation + dt * 6f) % 360f;
+            }
+            if (needsScroll()) {
+                mScroll = (mScroll + getWidth() * 0.22f * dt)
+                        % (mTitleWidth + mTitleClip.width());
+            }
+        }
+        mLastFrameTime = animate ? now : 0L;
+        mGlass.draw(canvas, false);
+        if (!mEditing) {
+            drawLyricsButton(canvas);
+        }
 
         // vinyl record: dark disc + grooves + album art + centre play button
         float artCx = mArtRect.centerX();
         float artCy = mArtRect.centerY();
         float artR = mArtSize * 0.5f;
-        float spin = (System.currentTimeMillis() % 60000L) / 60000f * 360f;
         canvas.save();
-        canvas.rotate(spin, mRecordCx, mRecordCy);
+        canvas.rotate(mRotation, mRecordCx, mRecordCy);
         mArtPaint.setStyle(Paint.Style.FILL);
         mArtPaint.setColor(0xE6202020);
         canvas.drawCircle(mRecordCx, mRecordCy, mRecordR, mArtPaint);
@@ -205,13 +313,6 @@ public class MusicCardView extends View {
         canvas.drawCircle(mRecordCx, mRecordCy, mRecordR * 0.74f, mArtPaint);
         mArtPaint.setStyle(Paint.Style.FILL);
         if (mArtShader != null && mArt != null && !mArt.isRecycled()) {
-            float scale = Math.max(mArtSize / mArt.getWidth(), mArtSize / mArt.getHeight());
-            mShaderMatrix.reset();
-            mShaderMatrix.setScale(scale, scale);
-            mShaderMatrix.postTranslate(
-                    mArtRect.left + (mArtSize - mArt.getWidth() * scale) * 0.5f,
-                    mArtRect.top + (mArtSize - mArt.getHeight() * scale) * 0.5f);
-            mArtShader.setLocalMatrix(mShaderMatrix);
             // the paint alpha survived from the disc/groove passes (0x2E) and was
             // veiling the cover with a dark film - reset it to fully opaque
             mArtPaint.setAlpha(255);
@@ -236,13 +337,16 @@ public class MusicCardView extends View {
         canvas.restore(); // end of the spinning disc
 
         // theme-aware text colour: white on the dark board, black on white
-        int textColor = PillBackground.isDarkMode() ? 0xFFFFFFFF : 0xFF222222;
+        int textColor = LiquidGlass.foreground(false);
         mTitlePaint.setColor(textColor);
         mArtistPaint.setColor(PillBackground.isDarkMode()
                 ? 0xCCFFFFFF : 0x99000000);
         // scroll title (marquee) inside the clip band
         if (!mTitle.isEmpty()) {
             drawMarqueeTitle(canvas);
+        } else if (mEditing && !mHasMedia) {
+            canvas.drawText("音乐", mTitleClip.left,
+                    mTitleClip.bottom - mTitlePaint.getTextSize() * 0.12f, mTitlePaint);
         }
         if (!mArtist.isEmpty()) {
             android.graphics.Paint.Align oldAlign = mArtistPaint.getTextAlign();
@@ -254,41 +358,50 @@ public class MusicCardView extends View {
         }
 
         // controls
-        boolean enabled = mHasMedia;
+        boolean enabled = mHasMedia && !mEditing;
         int alpha = enabled ? 255 : 70;
-        drawPrevious(canvas, alpha);
-        drawPlayPause(canvas, alpha);
-        drawNext(canvas, alpha);
+        mButtonPaint.setColor(textColor);
+        mButtonPaint.setAlpha(alpha);
+        mButtonFill.setColor(textColor);
+        mButtonFill.setAlpha(alpha);
+        drawPrevious(canvas);
+        drawNext(canvas);
+        // This glyph is over the album artwork, not the glass surface.
+        mButtonFill.setColor(0xFFFFFFFF);
+        mButtonFill.setAlpha(alpha);
+        drawPlayPause(canvas);
 
-        // keep the marquee running only while active and needed
-        boolean spinning = mPlaying && mHasMedia;
-        if ((mActive && needsScroll()) || spinning) {
-            long now = System.currentTimeMillis();
-            if (mLastFrameTime != 0) {
-                float dt = (now - mLastFrameTime) / 1000f;
-                mScroll += getWidth() * 0.22f * dt;
-                if (mScroll > mTitlePaint.measureText(mTitle) + getWidth() * 0.25f) {
-                    mScroll = 0f;
-                }
-            }
-            mLastFrameTime = now;
-            postInvalidateOnAnimation();
+        if (mEditing) {
+            mButtonPaint.setColor(textColor);
+            mButtonPaint.setStrokeCap(Paint.Cap.ROUND);
+            float x = mCardRect.centerX();
+            float y = mCardRect.height() * 0.09f;
+            float half = mCardRect.height() * 0.055f;
+            float gap = mCardRect.height() * 0.035f;
+            canvas.drawLine(x - half, y, x + half, y, mButtonPaint);
+            canvas.drawLine(x - half, y + gap, x + half, y + gap, mButtonPaint);
+            mButtonPaint.setStrokeCap(Paint.Cap.BUTT);
+        }
+
+        removeCallbacks(mAnimationFrame);
+        if (animate) {
+            postDelayed(mAnimationFrame, 33L);
         }
     }
 
     private boolean needsScroll() {
-        return !mTitle.isEmpty() && mTitlePaint.measureText(mTitle) > mTitleClip.width();
+        return !mTitle.isEmpty() && mTitleWidth > mTitleClip.width();
     }
 
     private void drawLyricsButton(Canvas canvas) {
         boolean on = LyricsFloat.isShowing();
         mArtPaint.setStyle(Paint.Style.FILL);
-        mArtPaint.setColor(on ? 0xE6108CFF : 0x66FFFFFF);
+        mArtPaint.setColor(on ? 0xE6108CFF : PillBackground.isDarkMode() ? 0x22FFFFFF : 0x55FFFFFF);
         canvas.drawRoundRect(mLyricsRect, mLyricsRect.height() * 0.5f,
                 mLyricsRect.height() * 0.5f, mArtPaint);
-        mArtPaint.setColor(on ? 0xFFFFFFFF : 0xFF333333);
+        mArtPaint.setColor(LiquidGlass.foreground(on));
         mArtPaint.setTextAlign(android.graphics.Paint.Align.CENTER);
-        float size = mLyricsRect.height() * 0.52f;
+        float size = mLyricsRect.height() * 0.60f;
         mArtPaint.setTextSize(size);
         android.graphics.Paint.FontMetrics fm = mArtPaint.getFontMetrics();
         float baseline = mLyricsRect.centerY() - (fm.ascent + fm.descent) * 0.5f;
@@ -301,7 +414,7 @@ public class MusicCardView extends View {
         canvas.clipRect(mTitleClip);
         float baseline = mTitleClip.top + (mTitleClip.height() - mTitlePaint.getTextSize()) * 0.5f
                 + mTitlePaint.getTextSize() * 0.85f;
-        float tw = mTitlePaint.measureText(mTitle);
+        float tw = mTitleWidth;
         if (tw <= mTitleClip.width()) {
             canvas.drawText(mTitle, mTitleClip.left, baseline, mTitlePaint);
         } else {
@@ -312,9 +425,7 @@ public class MusicCardView extends View {
         canvas.restore();
     }
 
-    private void drawPrevious(Canvas canvas, int alpha) {
-        mButtonPaint.setColor(Color.WHITE);
-        mButtonPaint.setAlpha(alpha);
+    private void drawPrevious(Canvas canvas) {
         float cx = mPrevRect.centerX();
         float cy = mPrevRect.centerY();
         float h = mPrevRect.height() * 0.55f;
@@ -328,9 +439,7 @@ public class MusicCardView extends View {
         canvas.drawLine(cx - w * 0.5f, cy - h * 0.5f, cx - w * 0.5f, cy + h * 0.5f, mButtonPaint);
     }
 
-    private void drawNext(Canvas canvas, int alpha) {
-        mButtonPaint.setColor(Color.WHITE);
-        mButtonPaint.setAlpha(alpha);
+    private void drawNext(Canvas canvas) {
         float cx = mNextRect.centerX();
         float cy = mNextRect.centerY();
         float h = mNextRect.height() * 0.55f;
@@ -344,7 +453,7 @@ public class MusicCardView extends View {
         canvas.drawLine(cx + w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f, mButtonPaint);
     }
 
-    private void drawPlayPause(Canvas canvas, int alpha) {
+    private void drawPlayPause(Canvas canvas) {
         float cx = mPlayRect.centerX();
         float cy = mPlayRect.centerY();
         float r = Math.min(mPlayRect.width(), mPlayRect.height()) * 0.5f;
@@ -352,8 +461,6 @@ public class MusicCardView extends View {
         if (mPlaying) {
             float barW = r * 0.14f;
             float barH = r * 0.50f;
-            mButtonFill.setColor(Color.WHITE);
-            mButtonFill.setAlpha(alpha);
             canvas.drawRect(cx - barW * 1.6f, cy - barH * 0.5f, cx - barW * 0.6f,
                     cy + barH * 0.5f, mButtonFill);
             canvas.drawRect(cx + barW * 0.6f, cy - barH * 0.5f, cx + barW * 1.6f,
@@ -364,27 +471,70 @@ public class MusicCardView extends View {
             mPath.lineTo(cx + r * 0.42f, cy);
             mPath.lineTo(cx - r * 0.22f, cy + r * 0.40f);
             mPath.close();
-            mButtonFill.setColor(Color.WHITE);
-            mButtonFill.setAlpha(alpha);
             canvas.drawPath(mPath, mButtonFill);
         }
     }
 
     @Override
-    public boolean onTouchEvent(MotionEvent event) {
-        if (event.getActionMasked() != MotionEvent.ACTION_UP || mCallback == null || !mHasMedia) {
-            return true;
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        updateAnimation();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(mAnimationFrame);
+        mLastFrameTime = 0L;
+        mArt = null;
+        mArtShader = null;
+        mArtPaint.setShader(null);
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (mAnimationFrame != null) {
+            updateAnimation();
         }
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (mAnimationFrame != null) {
+            updateAnimation();
+        }
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
         float x = event.getX();
         float y = event.getY();
-        if (mLyricsRect.contains(x, y)) {
-            mCallback.onLyrics();
-        } else if (mPrevRect.contains(x, y)) {
-            mCallback.onPrevious();
-        } else if (mNextRect.contains(x, y)) {
-            mCallback.onNext();
-        } else if (mPlayRect.contains(x, y)) {
-            mCallback.onPlayPause();
+        if (mEditing || mCallback == null || !mHasMedia) {
+            mTapTarget = null;
+            return true;
+        }
+        if (action == MotionEvent.ACTION_DOWN) {
+            mTapX = x;
+            mTapY = y;
+            mTapTarget = mLyricsTouchRect.contains(x, y) ? mLyricsTouchRect
+                    : mPrevRect.contains(x, y) ? mPrevRect
+                    : mNextRect.contains(x, y) ? mNextRect
+                    : mPlayRect.contains(x, y) ? mPlayRect : null;
+        } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN
+                || Math.abs(x - mTapX) > mTouchSlop || Math.abs(y - mTapY) > mTouchSlop) {
+            mTapTarget = null;
+        } else if (action == MotionEvent.ACTION_UP) {
+            RectF target = mTapTarget;
+            mTapTarget = null;
+            if (target == null || !target.contains(x, y)) return true;
+            mGlass.pulse(mTapX, mTapY);
+            if (target == mLyricsTouchRect) mCallback.onLyrics();
+            else if (target == mPrevRect) mCallback.onPrevious();
+            else if (target == mNextRect) mCallback.onNext();
+            else mCallback.onPlayPause();
         }
         return true;
     }

@@ -1,11 +1,29 @@
 package com.android.systemui.media;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.media.projection.IMediaProjection;
+import android.media.projection.IMediaProjectionManager;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.Process;
+import android.os.ServiceManager;
+import android.util.AtomicFile;
 import android.util.Log;
+import android.widget.Toast;
+
+import com.android.systemui.statusbar.phone.XTCPanelView;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 
 /**
  * Screen-capture consent activity (the component the framework's
@@ -39,6 +57,8 @@ public class MediaProjectionPermissionActivity extends Activity {
     /** Reuse this (already registered) transparent activity as the image picker. */
     public static final String EXTRA_PICK_PANEL_BG = "pick_panel_bg";
     private static final int REQ_PICK_BG = 1001;
+    private static final String STATE_BUILT_IN_PICKER = "built_in_picker";
+    private boolean mUsingBuiltInPicker;
 
     private static final String EXTRA_MEDIA_PROJECTION =
             "android.media.projection.extra.EXTRA_MEDIA_PROJECTION";
@@ -48,7 +68,11 @@ public class MediaProjectionPermissionActivity extends Activity {
         super.onCreate(savedInstanceState);
         if (getIntent() != null
                 && getIntent().getBooleanExtra(EXTRA_PICK_PANEL_BG, false)) {
-            pickPanelBackground();
+            if (savedInstanceState == null) {
+                pickPanelBackground();
+            } else if (savedInstanceState.getBoolean(STATE_BUILT_IN_PICKER)) {
+                showBuiltInPicker();
+            }
             return;
         }
         int resultCode = RESULT_CANCELED;
@@ -75,26 +99,41 @@ public class MediaProjectionPermissionActivity extends Activity {
         finish();
     }
 
-    /** Uses the system picker when available, otherwise a built-in image list. */
-    private void pickPanelBackground() {
-        try {
-            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
-            intent.setType("image/*");
-            intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            if (getPackageManager().queryIntentActivities(intent, 0).size() > 0) {
-                startActivityForResult(Intent.createChooser(intent, "选择背景图片"), REQ_PICK_BG);
-                return;
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "system picker unavailable: " + t);
-        }
-        showBuiltInPicker();
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean(STATE_BUILT_IN_PICKER, mUsingBuiltInPicker);
     }
 
-    /** This ROM has no DocumentsUI, so list the pictures on the device ourselves. */
+    private void pickPanelBackground() {
+        // Prefer the user's file manager; watches often have no DocumentsUI.
+        if (!launchImagePicker(Intent.ACTION_GET_CONTENT, "bin.mt.plus")
+                && !launchImagePicker(Intent.ACTION_GET_CONTENT, "bin.mt.plus.canary")
+                && !launchImagePicker(Intent.ACTION_OPEN_DOCUMENT, null)
+                && !launchImagePicker(Intent.ACTION_GET_CONTENT, null)) {
+            showBuiltInPicker();
+        }
+    }
+
+    private boolean launchImagePicker(String action, String packageName) {
+        Intent intent = new Intent(action);
+        intent.setType("image/*");
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        if (packageName != null) intent.setPackage(packageName);
+        try {
+            startActivityForResult(intent, REQ_PICK_BG);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            Log.d(TAG, "picker unavailable: " + action + " " + packageName, unavailable);
+            return false;
+        }
+    }
+
+    /** Watches without a document picker can still select locally stored pictures. */
     private void showBuiltInPicker() {
-        final java.util.List<java.io.File> images = collectImages();
+        mUsingBuiltInPicker = true;
+        final java.util.List<File> images = collectImages();
         if (images.isEmpty()) {
             Log.w(TAG, "no pictures found on the device");
             android.widget.Toast.makeText(this, "没有找到图片", android.widget.Toast.LENGTH_SHORT).show();
@@ -127,135 +166,107 @@ public class MediaProjectionPermissionActivity extends Activity {
             @Override
             public void onItemClick(android.widget.AdapterView<?> parent,
                     android.view.View view, int position, long id) {
-                applyBackgroundFromFile(images.get(position));
+                File image = images.get(position);
+                if (!saveBackground(() -> new FileInputStream(image))) {
+                    showImageError();
+                }
             }
         });
         setContentView(list);
     }
 
-    private java.util.List<java.io.File> collectImages() {
-        java.util.List<java.io.File> result = new java.util.ArrayList<java.io.File>();
-        String[] dirs = {"/sdcard/DCIM", "/sdcard/Pictures", "/sdcard/Download",
-                "/sdcard/Screenshots", "/sdcard/Photo", "/sdcard/image", "/sdcard"};
-        for (String dir : dirs) {
-            java.io.File folder = new java.io.File(dir);
-            java.io.File[] files = folder.listFiles();
-            if (files == null) {
-                continue;
-            }
-            for (java.io.File file : files) {
-                if (!file.isFile() || result.contains(file)) {
-                    continue;
-                }
-                String name = file.getName().toLowerCase();
-                if (name.endsWith(".jpg") || name.endsWith(".jpeg")
-                        || name.endsWith(".png") || name.endsWith(".webp")
-                        || name.endsWith(".bmp")) {
-                    result.add(file);
-                    if (result.size() >= 120) {
-                        break;
-                    }
-                }
-            }
-            if (result.size() >= 120) {
-                break;
-            }
+    private java.util.List<File> collectImages() {
+        java.util.Set<File> images = new java.util.HashSet<>();
+        File storage = android.os.Environment.getExternalStorageDirectory();
+        for (String directory : new String[]{"DCIM", "Pictures", "Download", "Screenshots",
+                "Photo", "image"}) {
+            collectImages(new File(storage, directory), 3, images);
         }
-        java.util.Collections.sort(result, new java.util.Comparator<java.io.File>() {
-            @Override
-            public int compare(java.io.File a, java.io.File b) {
-                return Long.compare(b.lastModified(), a.lastModified());
-            }
-        });
-        return result;
+        collectImages(storage, 0, images);
+        java.util.List<File> sorted = new java.util.ArrayList<>(images);
+        sorted.sort(java.util.Comparator.comparingLong(File::lastModified).reversed());
+        return sorted.subList(0, Math.min(120, sorted.size()));
     }
 
-    private void applyBackgroundFromFile(java.io.File file) {
-        try {
-            android.graphics.BitmapFactory.Options bounds =
-                    new android.graphics.BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
-            int sample = 1;
-            while (bounds.outWidth / sample > 1080 || bounds.outHeight / sample > 1920) {
-                sample *= 2;
+    private void collectImages(File directory, int depth, java.util.Set<File> images) {
+        File[] files = directory.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (file.isDirectory()) {
+                if (depth > 0) collectImages(file, depth - 1, images);
+                continue;
             }
-            android.graphics.BitmapFactory.Options opts =
-                    new android.graphics.BitmapFactory.Options();
-            opts.inSampleSize = sample;
-            android.graphics.Bitmap bitmap = android.graphics.BitmapFactory
-                    .decodeFile(file.getAbsolutePath(), opts);
-            if (bitmap == null) {
-                finish();
-                return;
+            String name = file.getName().toLowerCase(java.util.Locale.ROOT);
+            if (name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png")
+                    || name.endsWith(".webp") || name.endsWith(".bmp")) {
+                images.add(file);
             }
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(
-                    new java.io.File(getFilesDir(), "panel_bg.png"));
-            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fos);
-            fos.close();
-            com.android.systemui.statusbar.phone.XTCPanelView panel =
-                    com.android.systemui.statusbar.phone.XTCPanelView.getActive();
-            if (panel != null) {
-                panel.setCustomBackground(bitmap);
-            }
-            Log.i(TAG, "custom background applied: " + file.getName());
-        } catch (Throwable t) {
-            Log.w(TAG, "apply background failed: " + t);
         }
-        finish();
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK_BG) {
-            return;
-        }
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+        if (requestCode != REQ_PICK_BG) return;
+        if (resultCode != RESULT_OK) {
             finish();
             return;
         }
+        Uri uri = data == null ? null : data.getData();
+        if (uri == null && data != null && data.getClipData() != null
+                && data.getClipData().getItemCount() > 0) {
+            uri = data.getClipData().getItemAt(0).getUri();
+        }
+        final Uri selected = uri;
+        if (selected == null || !saveBackground(() -> getContentResolver().openInputStream(selected))) {
+            showImageError();
+            showBuiltInPicker();
+        }
+    }
+
+    private interface ImageInput {
+        InputStream open() throws IOException;
+    }
+
+    private boolean saveBackground(ImageInput input) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        Bitmap bitmap = null;
+        AtomicFile target = new AtomicFile(new File(getFilesDir(), "panel_bg.png"));
+        FileOutputStream output = null;
         try {
-            android.net.Uri uri = data.getData();
-            java.io.InputStream is = getContentResolver().openInputStream(uri);
-            android.graphics.BitmapFactory.Options bounds =
-                    new android.graphics.BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            android.graphics.BitmapFactory.decodeStream(is, null, bounds);
-            if (is != null) {
-                is.close();
+            try (InputStream stream = input.open()) {
+                BitmapFactory.decodeStream(stream, null, options);
             }
+            if (options.outWidth <= 0 || options.outHeight <= 0) return false;
             int sample = 1;
-            while (bounds.outWidth / sample > 1080 || bounds.outHeight / sample > 1920) {
+            while (options.outWidth / sample > 1080 || options.outHeight / sample > 1920) {
                 sample *= 2;
             }
-            is = getContentResolver().openInputStream(uri);
-            android.graphics.BitmapFactory.Options opts =
-                    new android.graphics.BitmapFactory.Options();
-            opts.inSampleSize = sample;
-            android.graphics.Bitmap bitmap =
-                    android.graphics.BitmapFactory.decodeStream(is, null, opts);
-            if (is != null) {
-                is.close();
+            options.inSampleSize = sample;
+            options.inJustDecodeBounds = false;
+            try (InputStream stream = input.open()) {
+                bitmap = BitmapFactory.decodeStream(stream, null, options);
             }
-            if (bitmap != null) {
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(
-                        new java.io.File(getFilesDir(), "panel_bg.png"));
-                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fos);
-                fos.close();
-                com.android.systemui.statusbar.phone.XTCPanelView panel =
-                        com.android.systemui.statusbar.phone.XTCPanelView.getActive();
-                if (panel != null) {
-                    panel.setCustomBackground(bitmap);
-                    panel.expandActive();
-                }
-                Log.i(TAG, "custom background saved: "
-                        + bitmap.getWidth() + "x" + bitmap.getHeight());
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "picking background failed: " + t);
+            if (bitmap == null) return false;
+            output = target.startWrite();
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) return false;
+            target.finishWrite(output);
+            output = null;
+        } catch (IOException | RuntimeException failure) {
+            Log.w(TAG, "unable to save panel background", failure);
+            return false;
+        } finally {
+            if (output != null) target.failWrite(output);
+            if (bitmap != null) bitmap.recycle();
         }
         finish();
+        new Handler(getMainLooper()).post(XTCPanelView::expandActive);
+        return true;
+    }
+
+    private void showImageError() {
+        Toast.makeText(this, "无法读取或保存这张图片", Toast.LENGTH_SHORT).show();
     }
 
     /**
@@ -265,36 +276,28 @@ public class MediaProjectionPermissionActivity extends Activity {
      */
     private Intent createGrantIntent(int uid, String packageName) {
         try {
-            Object binder = Class.forName("android.os.ServiceManager")
-                    .getMethod("getService", String.class)
-                    .invoke(null, "media_projection");
-            if (!(binder instanceof IBinder)) {
-                return null;
-            }
-            Class<?> managerClass = Class.forName(
-                    "android.media.projection.IMediaProjectionManager");
-            Object manager = Class.forName("android.media.projection.IMediaProjectionManager$Stub")
-                    .getMethod("asInterface", IBinder.class)
-                    .invoke(null, binder);
+            IMediaProjectionManager manager = IMediaProjectionManager.Stub.asInterface(
+                    ServiceManager.getService("media_projection"));
             if (manager == null) {
+                Log.w(TAG, "media_projection service unavailable");
                 return null;
             }
-            Object projection = managerClass
-                    .getMethod("createProjection", int.class, String.class, int.class, boolean.class)
-                    .invoke(manager, uid, packageName, 0, false);
+            IMediaProjection projection = manager.createProjection(
+                    uid,
+                    packageName,
+                    0,
+                    false);
             if (projection == null) {
+                Log.w(TAG, "createProjection returned null");
                 return null;
             }
-            IBinder projectionBinder = (IBinder) projection.getClass()
-                    .getMethod("asBinder")
-                    .invoke(projection);
             Intent intent = new Intent();
             Bundle bundle = new Bundle();
-            bundle.putBinder(EXTRA_MEDIA_PROJECTION, projectionBinder);
+            bundle.putBinder(EXTRA_MEDIA_PROJECTION, projection.asBinder());
             intent.putExtras(bundle);
             return intent;
         } catch (Throwable t) {
-            Log.w(TAG, "hidden createProjection failed: " + t);
+            Log.e(TAG, "vendor createProjection failed", t);
             return null;
         }
     }

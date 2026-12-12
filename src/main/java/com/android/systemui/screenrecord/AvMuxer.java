@@ -14,14 +14,16 @@ import java.nio.ByteOrder;
 import java.util.Locale;
 
 /**
- * Mixes the recorded device audio (a PCM WAV written by
- * {@link InternalAudioRecorder}) into the finished video mp4, producing
- * A/V muxed output at the requested destination.
+ * Merges the separately recorded tracks into the finished mp4: the H.264 video
+ * produced by {@link ScreenMediaRecorder} and the AAC-in-MP4 audio produced by
+ * {@link InternalAudioRecorder} (the vendor split pipeline
+ * {@code ScreenMediaRecorder} + {@code ScreenInternalAudioRecorder} +
+ * {@code ScreenRecordingMuxer}).
  *
- * Pure public API: MediaExtractor demuxes the H.264 track from the video file
- * and the AAC track from the audio file, MediaMuxer writes the final mp4.
- * Returns the video-only file untouched when anything fails (graceful
- * degradation to a silent recording).
+ * <p>Pure public API: MediaExtractor demuxes the H.264 track from the video file
+ * and the AAC track from the audio file; MediaMuxer writes the final mp4. No
+ * re-encoding happens. Returns the video-only file untouched when anything
+ * fails (graceful degradation to a silent recording).</p>
  */
 final class AvMuxer {
 
@@ -32,9 +34,9 @@ final class AvMuxer {
     }
 
     /**
-     * @param videoFile recorded mp4 (H.264, possibly silent)
-     * @param audioFile wav written by InternalAudioRecorder
-     * @param outFile   destination (usually the video file replaced in place)
+     * @param videoFile recorded mp4 (H.264 video track, no audio)
+     * @param audioFile audio-only mp4 written by InternalAudioRecorder (AAC track)
+     * @param outFile   destination (usually a new file next to the video)
      * @return true when outFile was written successfully
      */
     static boolean mux(File videoFile, File audioFile, File outFile) {

@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -17,53 +16,59 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.android.systemui.R;
 
 import java.lang.ref.WeakReference;
 
 /**
- * SOS screen-flashlight activity (manifest: dialog-styled Activity, singleTask,
- * showWhenLocked, {@code XtcStayFront=true}).
+ * SOS flashlight activity - functional replica of the vendor
+ * {@code com.android.systemui.flashlight.FlashLightSOSDialog} UI, driven by the
+ * exact SOS rhythm of the vendor torch controller
+ * ({@code statusbar.policy.q} / {@code flashlight.a}).
  *
- * Drives a screen light with the exact rhythm of the original vendor
- * implementation ({@code statusbar.policy.q}) so the SOS signal is standard
- * "3 short - 3 long - 3 short":
- *
+ * <p>SOS rhythm (vendor constants, unchanged):</p>
  * <pre>
- *   toggle points (ms, relative to the start of one 8180 ms cycle):
+ *   toggle points inside one 8180 ms cycle:
  *   1000, 1230, 1330, 1560, 1660, 1890,
  *   2390, 3190, 3690,
  *   4490, 4990, 5790,
  *   6290, 6520, 6620, 6850, 6950, 7180
- *   period = 8180 ms
  * </pre>
+ * <p>The first toggle is ON, the 18th is OFF, so one cycle is the standard
+ * "3 short - 3 long - 3 short" SOS signal; then it repeats.</p>
  *
- * Behaviour:
- *  - full screen light panel toggled at every point above (screen flashlight,
- *    because API 27 has no torch path),
- *  - warning text from the vendor resources ({@code flash_sos_tip}),
- *  - {@code SOS灯光信号} title button starts/stops the pattern,
- *  - a tap on the top strip ("切换成普通手电") closes the dialog and opens
- *    {@link FlashLightActivity}, mirroring the original {@code v_switch_instead}
- *    hit area,
- *  - a partial wake lock is held (30 min timeout) and the SOS stops
- *    automatically after 30 minutes (original WakeLock 1805000 ms / auto-off
- *    1800000 ms),
- *  - screen stays on and the activity shows over the lock screen.
+ * <p><b>W4 (screen flashlight):</b> every ON phase show the white full-screen
+ * light overlay and hold the window at maximum brightness; OFF phases fall back
+ * to the vendor dark gradient background. The vendor WakeLock
+ * ({@code PARTIAL_WAKE_LOCK}, 1805000 ms) and the 30 minute auto-stop
+ * (1800000 ms) are kept.</p>
  *
- * Original APK logic: {@code flashlight.FlashLightSOSDialog} +
- * {@code flashlight.a} (8180 ms period TimerTask scheduler) +
- * {@code statusbar.policy.q} (SOS rhythm). Rebuilt with a main-thread Handler;
- * the vendor Lottie guide (API 30 only) is intentionally not rebuilt.
+ * <p><b>W5 (hardware torch):</b> every toggle point switches
+ * {@code CameraManager.setTorchMode()}; camera occupancy is detected through the
+ * independent {@link FlashlightTorchController} callback - a camera conflict
+ * turns the SOS off and warns with
+ * {@code R.string.interrupt_flashlight_when_use_camera}, a failed start warns
+ * with {@code R.string.no_flashlight_when_use_camera}.</p>
+ *
+ * <p>Vendor UI elements rebuilt in code (Mode A cannot add resources): the full
+ * screen {@code ib_sos_switch} state selector, the {@code dp_80 x dp_80} "switch
+ * to normal flashlight" hot zone at {@code dp_40} from the top, the
+ * {@code sp_10} warning text {@code flash_sos_tip} and the
+ * {@code sp_15} button {@code flash_sos_title} with the
+ * {@code selector_flash_sos_title_bg} background. The activity keeps the vendor
+ * window flags (keep screen on + show when locked) and the
+ * {@code XtcStayFront} metadata declared in the manifest.</p>
  */
 public class FlashLightSOSDialog extends Activity {
 
     private static final String TAG = "FlashLightSOS";
 
-    /** Toggle points of one SOS cycle, copied from the original implementation. */
+    /** Vendor SOS toggle points (relative to the start of one cycle). */
     private static final int[] SOS_PATTERN_MS = new int[]{
             1000, 1230, 1330, 1560, 1660, 1890,
             2390, 3190, 3690,
@@ -80,15 +85,21 @@ public class FlashLightSOSDialog extends Activity {
     private final Handler mHandler = new Handler(Looper.getMainLooper());
 
     private FrameLayout mRoot;
-    private View mLightPanel;
+    private FlashLightBeamView mBeamView;
+    private View mLightOverlay;
+    private ImageView mSosSwitchView;
     private TextView mTitleButton;
-    private TextView mStateText;
 
+    private boolean mTorchMode;
+    private FlashlightTorchController mTorchController;
     private PowerManager.WakeLock mWakeLock;
+
     private boolean mSosRunning;
-    private boolean mLightShowing;
+    private boolean mLightOn;
     private int mStepIndex;
     private long mCycleStartElapsed;
+    private WindowManager.LayoutParams mWindowParams;
+    private float mOriginalWindowBrightness = -1f;
 
     private final Runnable mStepTask = new Runnable() {
         @Override
@@ -96,7 +107,7 @@ public class FlashLightSOSDialog extends Activity {
             if (!mSosRunning) {
                 return;
             }
-            toggleLight();
+            setLight(!mLightOn);
             mStepIndex++;
             if (mStepIndex >= SOS_PATTERN_MS.length) {
                 mStepIndex = 0;
@@ -117,6 +128,30 @@ public class FlashLightSOSDialog extends Activity {
         }
     };
 
+    private final FlashlightTorchController.Listener mTorchListener =
+            new FlashlightTorchController.Listener() {
+                @Override
+                public void onTorchAvailabilityChanged(boolean available) {
+                    if (available || !mSosRunning) {
+                        return;
+                    }
+                    Toast.makeText(FlashLightSOSDialog.this,
+                            R.string.interrupt_flashlight_when_use_camera,
+                            Toast.LENGTH_SHORT).show();
+                    stopSos();
+                }
+
+                @Override
+                public void onTorchStateChanged(boolean enabled) {
+                    // Authoritative torch state from the framework.
+                    if (mTorchMode && mSosRunning) {
+                        FlashlightStatus.setTorch(enabled);
+                        mLightOn = enabled;
+                        updateSosUi();
+                    }
+                }
+            };
+
     // ---------------------------------------------------------------- lifecycle
 
     @Override
@@ -131,14 +166,26 @@ public class FlashLightSOSDialog extends Activity {
             Log.w(TAG, "setShowWhenLocked unavailable", t);
         }
         sInstance = new WeakReference<>(this);
+        mTorchMode = FlashlightTorchController.shouldUseTorch(this);
+        mWindowParams = window.getAttributes();
+        mOriginalWindowBrightness = mWindowParams.screenBrightness;
         buildUi();
+        if (mTorchMode) {
+            mTorchController = FlashlightTorchController.getInstance(this);
+            mTorchController.addListener(mTorchListener);
+        }
         startSos();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        mHandler.removeCallbacksAndMessages(null);
         stopSos();
+        if (mTorchController != null) {
+            mTorchController.removeListener(mTorchListener);
+            mTorchController = null;
+        }
         FlashLightSOSDialog current = sInstance == null ? null : sInstance.get();
         if (current == this) {
             sInstance = null;
@@ -149,116 +196,140 @@ public class FlashLightSOSDialog extends Activity {
 
     private void buildUi() {
         mRoot = new FrameLayout(this);
-        mRoot.setBackgroundColor(Color.BLACK);
+        mRoot.setBackgroundResource(R.drawable.shape_rectangle_sos_gradient_bg);
 
-        mLightPanel = new View(this);
-        mLightPanel.setBackgroundColor(Color.WHITE);
-        mLightPanel.setVisibility(View.INVISIBLE);
-        mRoot.addView(mLightPanel, new FrameLayout.LayoutParams(
+        mBeamView = new FlashLightBeamView(this);
+        mBeamView.setStyle(mTorchMode
+                ? FlashLightBeamView.STYLE_TORCH : FlashLightBeamView.STYLE_SCREEN);
+        mBeamView.setPanelSize(
+                getResources().getDimensionPixelSize(R.dimen.dp_160),
+                getResources().getDimensionPixelSize(R.dimen.dp_180));
+        mRoot.addView(mBeamView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setGravity(Gravity.CENTER_HORIZONTAL);
-        int padding = dp(12);
-        content.setPadding(padding, padding, padding, padding);
-
-        mTitleButton = new TextView(this);
-        mTitleButton.setText(R.string.flash_sos_title);
-        mTitleButton.setTextColor(Color.WHITE);
-        mTitleButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        mTitleButton.setGravity(Gravity.CENTER);
-        mTitleButton.setPadding(dp(14), dp(8), dp(14), dp(8));
-        GradientDrawable buttonBackground = new GradientDrawable();
-        buttonBackground.setCornerRadius(dp(18));
-        buttonBackground.setColor(0x33FFFFFF);
-        mTitleButton.setBackground(buttonBackground);
-        mTitleButton.setOnClickListener(new View.OnClickListener() {
+        // Vendor ib_sos_switch: full-screen state selector (on/off artwork).
+        mSosSwitchView = new ImageView(this);
+        mSosSwitchView.setImageResource(R.drawable.selector_sos_switch);
+        mSosSwitchView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        mSosSwitchView.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View view) {
-                if (mSosRunning) {
-                    stopSos();
-                } else {
-                    startSos();
-                }
+                toggleSos();
             }
         });
-        content.addView(mTitleButton);
+        mRoot.addView(mSosSwitchView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
-        mStateText = new TextView(this);
-        mStateText.setTextColor(0xB3FFFFFF);
-        mStateText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        mStateText.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams stateParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        stateParams.topMargin = dp(6);
-        content.addView(mStateText, stateParams);
+        // W4 screen flash layer (white); unused in W5 torch mode.
+        mLightOverlay = new View(this);
+        mLightOverlay.setBackgroundColor(Color.WHITE);
+        mLightOverlay.setVisibility(View.INVISIBLE);
+        mLightOverlay.setClickable(false);
+        mLightOverlay.setFocusable(false);
+        mRoot.addView(mLightOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
-        LinearLayout.LayoutParams contentParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER);
-        mRoot.addView(content, contentParams);
+        // Bottom block: warning text (flash_sos_tip) above the SOS button.
+        LinearLayout bottomBlock = new LinearLayout(this);
+        bottomBlock.setOrientation(LinearLayout.VERTICAL);
+        bottomBlock.setGravity(Gravity.CENTER_HORIZONTAL);
+        int bottomMargin = getResources().getDimensionPixelSize(R.dimen.dp_14);
+        bottomBlock.setPadding(0, 0, 0, bottomMargin);
 
         TextView warning = new TextView(this);
         warning.setText(R.string.flash_sos_tip);
-        warning.setTextColor(0xB3FFFFFF);
-        warning.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        warning.setTextColor(getColor(R.color.color_white_percent_70));
+        warning.setTextSize(TypedValue.COMPLEX_UNIT_PX,
+                getResources().getDimension(R.dimen.sp_10));
         warning.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams warningParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams warningParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        warningParams.bottomMargin = getResources().getDimensionPixelSize(R.dimen.dp_8);
+        bottomBlock.addView(warning, warningParams);
+
+        mTitleButton = new TextView(this);
+        mTitleButton.setText(R.string.flash_sos_title);
+        mTitleButton.setTextColor(getColor(R.color.white));
+        mTitleButton.setTextSize(TypedValue.COMPLEX_UNIT_PX,
+                getResources().getDimension(R.dimen.sp_15));
+        mTitleButton.setGravity(Gravity.CENTER);
+        mTitleButton.setBackgroundResource(R.drawable.selector_flash_sos_title_bg);
+        mTitleButton.setClickable(true);
+        mTitleButton.setPadding(dp(18), dp(8), dp(18), dp(8));
+        mTitleButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                toggleSos();
+            }
+        });
+        bottomBlock.addView(mTitleButton);
+
+        FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        warningParams.bottomMargin = dp(14);
-        mRoot.addView(warning, warningParams);
+        mRoot.addView(bottomBlock, bottomParams);
 
-        // Top strip: "switch to normal flashlight" (original v_switch_instead).
+        // Vendor v_switch_instead: dp_80 x dp_80 hot zone, dp_40 from the top.
         View switchInstead = new View(this);
         switchInstead.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View view) {
                 Log.d(TAG, "switch to normal flashlight");
+                stopSos();
                 finish();
                 FlashLightActivity.requestOn(FlashLightSOSDialog.this);
             }
         });
         FrameLayout.LayoutParams switchParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, dp(40),
+                getResources().getDimensionPixelSize(R.dimen.dp_80),
+                getResources().getDimensionPixelSize(R.dimen.dp_80),
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        switchParams.topMargin = getResources().getDimensionPixelSize(R.dimen.dp_40);
         mRoot.addView(switchInstead, switchParams);
 
         setContentView(mRoot);
-        updateTitleState();
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private void updateTitleState() {
-        if (mTitleButton == null) {
-            return;
-        }
-        boolean sos = mSosRunning;
-        mTitleButton.setTextColor(sos
-                ? getResources().getColor(R.color.color_sos_title_selected)
-                : Color.WHITE);
-        if (mStateText != null) {
-            mStateText.setText(sos ? "SOS 信号发送中 · 轻触停止" : "轻触上方开始 SOS 信号");
-        }
     }
 
     // -------------------------------------------------------------- SOS engine
+
+    private void toggleSos() {
+        if (mSosRunning) {
+            stopSos();
+        } else {
+            startSos();
+        }
+    }
 
     private void startSos() {
         if (mSosRunning) {
             return;
         }
+        if (mTorchMode) {
+            if (mTorchController == null) {
+                mTorchController = FlashlightTorchController.getInstance(this);
+                mTorchController.addListener(mTorchListener);
+            }
+            if (!mTorchController.isAvailable()) {
+                // Another client occupies the camera: vendor shows this hint and
+                // keeps the SOS off.
+                Toast.makeText(this, R.string.no_flashlight_when_use_camera,
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            // The torch stays off until the first toggle point (vendor signal).
+            mTorchController.setTorchEnabled(false);
+        } else {
+            // W4: the screen is the light source - keep it at maximum.
+            applySosWindowBrightness();
+        }
         mSosRunning = true;
+        mLightOn = false;
         mStepIndex = 0;
-        mLightShowing = false;
         mCycleStartElapsed = SystemClock.uptimeMillis();
         acquireWakeLock();
         mHandler.removeCallbacks(mStepTask);
@@ -266,8 +337,13 @@ public class FlashLightSOSDialog extends Activity {
         mHandler.removeCallbacks(mAutoStopTask);
         mHandler.postDelayed(mAutoStopTask, SOS_MAX_DURATION_MS);
         FlashlightStatus.setSos(true);
-        updateTitleState();
-        Log.d(TAG, "SOS started");
+        FlashlightStatus.setTorch(false);
+        if (mBeamView != null) {
+            mBeamView.open();
+            mBeamView.setBlinkAlpha(0.25f);
+        }
+        updateSosUi();
+        Log.d(TAG, "SOS started (torchMode=" + mTorchMode + ")");
     }
 
     private void stopSos() {
@@ -275,21 +351,94 @@ public class FlashLightSOSDialog extends Activity {
         mHandler.removeCallbacks(mAutoStopTask);
         releaseWakeLock();
         mSosRunning = false;
-        mLightShowing = false;
-        if (mLightPanel != null) {
-            mLightPanel.setVisibility(View.INVISIBLE);
+        mLightOn = false;
+        if (mTorchMode && mTorchController != null) {
+            mTorchController.setTorchEnabled(false);
         }
+        if (mLightOverlay != null) {
+            mLightOverlay.setVisibility(View.INVISIBLE);
+        }
+        if (mBeamView != null) {
+            mBeamView.close();
+            mBeamView.setBlinkAlpha(1f);
+        }
+        restoreSosWindowBrightness();
         FlashlightStatus.setSos(false);
-        updateTitleState();
+        FlashlightStatus.setTorch(false);
+        updateSosUi();
         Log.d(TAG, "SOS stopped");
     }
 
-    private void toggleLight() {
-        mLightShowing = !mLightShowing;
-        if (mLightPanel != null) {
-            mLightPanel.setVisibility(mLightShowing ? View.VISIBLE : View.INVISIBLE);
+    /** Applies one ON/OFF phase of the SOS signal to the active light source. */
+    private void setLight(boolean on) {
+        mLightOn = on;
+        if (mTorchMode) {
+            if (mTorchController != null) {
+                boolean ok = mTorchController.setTorchEnabled(on);
+                if (!ok && on) {
+                    // Camera taken away mid-signal: vendor stops the SOS.
+                    if (mSosRunning) {
+                        Toast.makeText(this, R.string.interrupt_flashlight_when_use_camera,
+                                Toast.LENGTH_SHORT).show();
+                        mHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                stopSos();
+                            }
+                        });
+                    }
+                    return;
+                }
+            }
+            FlashlightStatus.setTorch(on);
+        } else if (mLightOverlay != null) {
+            mLightOverlay.setVisibility(on ? View.VISIBLE : View.INVISIBLE);
+        }
+        if (mBeamView != null) {
+            mBeamView.setBlinkAlpha(on ? 1f : 0.18f);
+        }
+        updateSosUi();
+    }
+
+    private void updateSosUi() {
+        boolean selected = mSosRunning;
+        if (mSosSwitchView != null) {
+            mSosSwitchView.setSelected(selected);
+        }
+        if (mTitleButton != null) {
+            mTitleButton.setSelected(selected);
+            mTitleButton.setTextColor(getColor(selected
+                    ? R.color.color_sos_title_selected : R.color.white));
         }
     }
+
+    // ---------------------------------------------------- W4 screen brightness
+
+    private void applySosWindowBrightness() {
+        if (mWindowParams == null) {
+            return;
+        }
+        mWindowParams.screenBrightness = 1f;
+        try {
+            getWindow().setAttributes(mWindowParams);
+        } catch (Throwable t) {
+            Log.w(TAG, "unable to set SOS window brightness", t);
+        }
+    }
+
+    private void restoreSosWindowBrightness() {
+        if (mWindowParams == null) {
+            return;
+        }
+        mWindowParams.screenBrightness = mOriginalWindowBrightness;
+        try {
+            getWindow().setAttributes(mWindowParams);
+        } catch (Throwable t) {
+            Log.w(TAG, "unable to restore SOS window brightness", t);
+        }
+    }
+
+    // ---------------------------------------------------------------- wake lock
 
     private void acquireWakeLock() {
         if (mWakeLock != null && mWakeLock.isHeld()) {
@@ -336,9 +485,9 @@ public class FlashLightSOSDialog extends Activity {
         return sInstance != null && sInstance.get() != null;
     }
 
-    /** Opens the SOS page (used by the flashlight tile equivalent / assistant). */
+    /** Opens the SOS page (flashlight tile / assistant target). */
     public static void requestShow(Context context) {
-        if (context == null) {
+        if (context == null || !FlashlightTorchController.shouldUseTorch(context)) {
             return;
         }
         try {
@@ -361,5 +510,9 @@ public class FlashLightSOSDialog extends Activity {
                 Log.w(TAG, "requestClose: unable to finish activity", t);
             }
         }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 }
